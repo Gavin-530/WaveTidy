@@ -9,6 +9,7 @@ const readline = require('node:readline/promises');
 const { isDeepStrictEqual } = require('node:util');
 
 const containers = new Set(['.mp4', '.mov', '.mkv']);
+const outputSuffix = '-音轨修复';
 const pcmCodec = /^pcm_(?:[su](?:8|(?:16|24|32)(?:le|be))|f(?:32|64)(?:le|be))$/;
 const ffmpeg = process.env.AUDIO_REPAIR_FFMPEG || 'ffmpeg';
 const ffprobe = process.env.AUDIO_REPAIR_FFPROBE || 'ffprobe';
@@ -760,37 +761,40 @@ function verifyWaveform(repaired, actual, stream) {
 
 const help = `音轨修复 | 参考音轨相消
 
-拖视频到「启动音轨修复.cmd」，或运行 node audio-repair.cjs "视频.mp4"
+拖视频到「启动音轨修复.cmd」可试听。拖视频或文件夹到「直接处理.cmd」可直接导出。
+命令行可传入一个或多个文件路径，也可传入文件夹路径（扫描当前层）。
 
 命令行选项
-  --reference 1       参考流编号，以工具所列编号为准
-  --targets 2,3       要修复的流编号，可指定多个
+  --direct            选完轨直接处理，可处理多个视频
+  --reference 1       参考流编号，以第一个可用视频所列编号为准
+  --targets 2,3       待修流编号，可指定多个
   --fit 3:12          用这段估计延迟和增益，单位为目标轨内秒数
   --range 0:35        只在这段尝试相消，单位为目标轨内秒数
   --max-delay 2       搜索的最大正负延迟秒数，默认 2，范围 0.01 到 10
-  --output 路径       指定新文件路径，扩展名与源文件相同
-  --export            直接导出，需明确提供 --reference 与 --targets
+  --output 路径       指定单个视频的输出路径，扩展名与源文件相同
+  --export            直接处理，需明确提供路径、--reference 与 --targets
   --help              显示帮助
 `;
 
 function parse(args) {
-  const options = { maxDelay: 2 };
+  const options = { maxDelay: 2, files: [] };
   const names = new Map([['--reference', 'reference'], ['--targets', 'targets'], ['--fit', 'fit'],
     ['--range', 'range'], ['--max-delay', 'maxDelay'], ['--output', 'output']]);
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === '--help' || arg === '-h') options.help = true;
+    else if (arg === '--direct') options.direct = true;
     else if (arg === '--export') options.export = true;
     else if (names.has(arg)) {
       const value = args[++i];
       if (!value || value.startsWith('--')) throw new Error(`${arg} 缺少参数`);
       options[names.get(arg)] = value;
-    } else if (!arg.startsWith('-') && !options.file) options.file = arg;
+    } else if (!arg.startsWith('-')) options.files.push(arg);
     else throw new Error(`无法识别的参数 ${arg}`);
   }
   options.maxDelay = Number(options.maxDelay);
   if (!(options.maxDelay >= 0.01 && options.maxDelay <= 10)) throw new Error('--max-delay 取 0.01 到 10 秒');
-  if (options.export && (!options.file || !options.reference || !options.targets)) {
+  if (options.export && (!options.files.length || !options.reference || !options.targets)) {
     throw new Error('--export 需要文件路径、--reference 和 --targets');
   }
   return options;
@@ -800,38 +804,89 @@ function cleanPath(value) {
   return value.trim().replace(/^(?:"(.*)"|'(.*)')$/, '$1$2');
 }
 
-async function main() {
-  const options = parse(process.argv.slice(2));
-  if (options.help) { console.log(help); return; }
-  const input = options.export ? null : readline.createInterface({ input: process.stdin, output: process.stdout });
+function typedPaths(line) {
+  const whole = cleanPath(line);
+  if (!whole || fs.existsSync(whole)) return whole ? [whole] : [];
+  const paths = line.trim().match(/"[^"]+"|'[^']+'|[^\s]+/g)?.map(cleanPath) || [];
+  return paths.length > 1 && paths.some((file) => fs.existsSync(file)) ? paths : [whole];
+}
+
+function gather(paths, direct) {
+  const entries = new Map();
+  const sort = new Intl.Collator('zh-CN', { numeric: true });
+  for (const value of paths) {
+    let source = path.resolve(value);
+    try {
+      source = fs.realpathSync(source);
+      const stat = fs.statSync(source);
+      if (stat.isDirectory()) {
+        if (!direct) throw new Error('请把文件夹拖到「直接处理.cmd」来批量处理');
+        const videos = fs.readdirSync(source, { withFileTypes: true }).filter((entry) => {
+          const { ext, name } = path.parse(entry.name);
+          return entry.isFile() && containers.has(ext.toLowerCase()) && !name.endsWith(outputSuffix);
+        });
+        if (!videos.length) throw new Error('文件夹当前层没有待处理的 MP4、MOV 或 MKV');
+        videos.sort((a, b) => sort.compare(a.name, b.name));
+        for (const entry of videos) {
+          const video = path.join(source, entry.name);
+          entries.set(video, { source: video });
+        }
+      } else {
+        if (!stat.isFile() || !containers.has(path.extname(source).toLowerCase())) {
+          throw new Error('请选择 MP4、MOV 或 MKV 文件');
+        }
+        entries.set(source, { source });
+      }
+    } catch (error) {
+      entries.set(source, { source, error: error.code === 'ENOENT' ? '找不到该路径' : error.message });
+    }
+  }
+  return [...entries.values()];
+}
+
+function trackLabel(stream) {
+  const { title, handler_name: handler, language } = stream.tags || {};
+  const customHandler = /^(?:SoundHandler|Core Media Audio|AudioHandler)$/i.test(handler || '') ? '' : handler;
+  return [(title || customHandler || '').trim(), language === 'und' ? '' : (language || '')];
+}
+
+async function selectTracks(source, audio, options, input) {
+  console.log(`\n${path.basename(source)} 音轨列表（流编号）`);
+  for (const stream of audio) {
+    console.log(`  ${stream.index}  ${stream.codec_name}  ${stream.sample_rate} Hz  ${stream.channels} 声道  ${stream.tags?.language || ''}  ${stream.tags?.title || stream.tags?.handler_name || ''}`);
+  }
+  const ref = (options.reference ?? await input.question('独立参考轨编号 ')).trim();
+  const targets = (options.targets ?? await input.question('待修轨编号，多个用逗号隔开 ')).trim().split(/[,，\s]+/);
+  const reference = audio.findIndex((stream) => String(stream.index) === ref);
+  const selected = [...new Set(targets)].map((id) => audio.findIndex((stream) => String(stream.index) === id));
+  if (reference < 0 || selected.some((index) => index < 0 || index === reference)) {
+    throw new Error('请输入列表中的音轨编号，参考轨和待修轨需要分开');
+  }
+  const slots = [reference, ...selected];
+  return { slots, count: audio.length, labels: slots.map((slot) => trackLabel(audio[slot])) };
+}
+
+function routingDifference(route, audio) {
+  if (route.count !== audio.length) return `音轨数量 ${audio.length} 与样板的 ${route.count} 不同`;
+  for (const [i, slot] of route.slots.entries()) {
+    if (!isDeepStrictEqual(route.labels[i], trackLabel(audio[slot]))) {
+      return `第 ${slot + 1} 条音轨的名称或语言与样板不同`;
+    }
+  }
+  return '';
+}
+
+async function processVideo(source, meta, reference, selected, destination, options, previewInput) {
+  for (const stream of [reference, ...selected]) {
+    if (stream.codec_name !== 'aac' && !pcmCodec.test(stream.codec_name)) {
+      throw new Error(`流 ${stream.index} 的 ${stream.codec_name} 超出 AAC / 常规整数与浮点 PCM 范围`);
+    }
+  }
+  const ext = path.extname(source);
+  if (path.extname(destination).toLowerCase() !== ext.toLowerCase()) throw new Error('输出需要使用原封装扩展名');
   let temp;
   let staging;
   try {
-    const value = cleanPath(options.file || await input.question('拖入或输入视频路径 ［Enter 退出］ '));
-    if (!value) return;
-    const source = fs.realpathSync(value);
-    const ext = path.extname(source);
-    if (!containers.has(ext.toLowerCase()) || !fs.statSync(source).isFile()) throw new Error('请选择 MP4、MOV 或 MKV 文件');
-    const meta = await inspect(source);
-    const audio = meta.streams.filter((stream) => stream.codec_type === 'audio');
-    if (audio.length < 2) throw new Error('视频至少需要一条独立参考轨和一条待修轨');
-    console.log('\n音轨列表（流编号）');
-    for (const stream of audio) console.log(`  ${stream.index}  ${stream.codec_name}  ${stream.sample_rate} Hz  ${stream.channels} 声道  ${stream.tags?.language || ''}  ${stream.tags?.title || stream.tags?.handler_name || ''}`);
-    const ref = (options.reference ?? await input.question('独立参考轨编号 ')).trim();
-    const targets = (options.targets ?? await input.question('待修轨编号，多个用逗号隔开 ')).trim().split(/[,，\s]+/);
-    const reference = audio.find((stream) => String(stream.index) === ref);
-    const selected = [...new Set(targets)].map((id) => audio.find((stream) => String(stream.index) === id));
-    if (!reference || selected.some((stream) => !stream || stream === reference)) {
-      throw new Error('请输入列表中的音轨编号，参考轨和待修轨需要分开');
-    }
-    for (const stream of [reference, ...selected]) {
-      if (stream.codec_name !== 'aac' && !pcmCodec.test(stream.codec_name)) {
-        throw new Error(`流 ${stream.index} 的 ${stream.codec_name} 不在首版 AAC / 常规整数与浮点 PCM 范围内`);
-      }
-    }
-    const destination = path.resolve(options.output || `${source.slice(0, -ext.length)}-音轨修复${ext}`);
-    if (path.extname(destination).toLowerCase() !== ext.toLowerCase()) throw new Error('输出需要使用原封装扩展名');
-    if (fs.existsSync(destination)) throw new Error(`输出已存在：${destination}`);
     temp = fs.mkdtempSync(path.join(os.tmpdir(), 'audio-repair-'));
     console.log('\n解码并分析参考轨…');
     const clean = await decode(source, reference, path.join(temp, 'reference.f64'));
@@ -840,11 +895,11 @@ async function main() {
       console.log(`分析流 ${stream.index}…`);
       const item = await repair(source, stream, clean, options, temp);
       items.push(item);
-      if (input) await preview(item, temp, input);
+      if (previewInput) await preview(item, temp, previewInput);
     }
-    if (input) {
+    if (previewInput) {
       console.log(`\n输出到 ${destination}`);
-      if (!/^(y|yes|是)$/i.test((await input.question('导出修复视频？［y / Enter 取消］ ')).trim())) return;
+      if (!/^(y|yes|是)$/i.test((await previewInput.question('导出修复视频？［y / Enter 取消］ ')).trim())) return false;
     }
     console.log('\n重新封装并校验…');
     staging = fs.mkdtempSync(path.join(path.dirname(destination), '.audio-repair-'));
@@ -858,10 +913,68 @@ async function main() {
       fs.copyFileSync(candidate, destination, fs.constants.COPYFILE_EXCL);
     }
     console.log(`修复完成\n${destination}`);
+    return true;
   } finally {
-    input?.close();
     if (staging) fs.rmSync(staging, { recursive: true, force: true });
     if (temp) fs.rmSync(temp, { recursive: true, force: true });
+  }
+}
+
+async function main() {
+  const options = parse(process.argv.slice(2));
+  if (options.help) { console.log(help); return; }
+  const direct = options.direct || options.export;
+  const input = options.export ? null : readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const values = options.files.length ? options.files : typedPaths(await input.question(direct
+      ? '拖入或输入视频或文件夹路径 ［Enter 退出］ ' : '拖入或输入视频路径 ［Enter 退出］ '));
+    if (!values.length) return;
+    const entries = gather(values, direct);
+    const batch = entries.length > 1;
+    if (batch && !direct) throw new Error('批量处理请使用「直接处理.cmd」或 --direct');
+    if (batch && options.output) throw new Error('--output 只用于单个视频');
+    let route;
+    let success = 0;
+    const issues = [];
+    function record(kind, source, message) {
+      if (!batch && kind === '失败') throw new Error(message);
+      console.log(`${kind}：${message}`);
+      issues.push({ kind, source, message: message.split('\n')[0] });
+    }
+    for (const [index, { source, error }] of entries.entries()) {
+      if (batch) console.log(`\n[${index + 1}/${entries.length}] ${source}`);
+      if (error) { record('失败', source, error); continue; }
+      let meta, audio;
+      try {
+        meta = await inspect(source);
+        audio = meta.streams.filter((stream) => stream.codec_type === 'audio');
+        if (audio.length < 2) throw new Error('视频至少需要一条独立参考轨和一条待修轨');
+      } catch (error) { record('失败', source, error.message); continue; }
+      if (!route) {
+        if (batch) console.log('本次按音轨顺序套用到其他视频。有名称或语言的音轨也会检查标签。');
+        route = await selectTracks(source, audio, options, input);
+        if (direct) input?.close();
+      } else {
+        const difference = routingDifference(route, audio);
+        if (difference) { record('跳过', source, difference); continue; }
+      }
+      const [reference, ...targets] = route.slots.map((slot) => audio[slot]);
+      const ext = path.extname(source);
+      const destination = path.resolve(options.output || `${source.slice(0, -ext.length)}${outputSuffix}${ext}`);
+      if (fs.existsSync(destination)) { record('跳过', source, `输出已存在：${destination}`); continue; }
+      if (batch) console.log(`  参考流 ${reference.index}，待修流 ${targets.map((stream) => stream.index).join(', ')}`);
+      try {
+        if (await processVideo(source, meta, reference, targets, destination, options, direct ? null : input)) success++;
+      } catch (error) { record('失败', source, error.message); }
+    }
+    const failed = issues.filter((issue) => issue.kind === '失败').length;
+    if (batch) {
+      console.log(`\n批量结束。成功 ${success}，跳过 ${issues.length - failed}，失败 ${failed}。`);
+      for (const { kind, source, message } of issues) console.log(`  ${kind} ${source} · ${message}`);
+    }
+    if (failed || (!batch && issues.length)) process.exitCode = 1;
+  } finally {
+    input?.close();
   }
 }
 
