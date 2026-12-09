@@ -9,7 +9,8 @@ const readline = require('node:readline/promises');
 const { isDeepStrictEqual } = require('node:util');
 
 const containers = new Set(['.mp4', '.mov', '.mkv']);
-const outputSuffix = '-音轨修复';
+const outputSuffix = '-WaveTidy';
+const legacyOutputSuffix = '-音轨修复';
 const pcmCodec = /^pcm_(?:[su](?:8|(?:16|24|32)(?:le|be))|f(?:32|64)(?:le|be))$/;
 const ffmpeg = process.env.AUDIO_REPAIR_FFMPEG || 'ffmpeg';
 const ffprobe = process.env.AUDIO_REPAIR_FFPROBE || 'ffprobe';
@@ -215,7 +216,7 @@ function coarseMatch(target, reference, first, count, stride, radius) {
         const sumY = b.sum[k + n] - b.sum[k];
         const varY = b.square[k + n] - b.square[k] - sumY ** 2 / n;
         if (varY < 1e-8 * n) continue;
-        const score = Math.abs(re[k] / size - sumX * sumY / n) / Math.sqrt(varX * varY);
+        const score = Math.min(1, Math.abs(re[k] / size - sumX * sumY / n) / Math.sqrt(varX * varY));
         peaks[k] = Math.max(peaks[k], score);
         if (score > best.score) Object.assign(best, { score, tc, rc, k });
       }
@@ -251,7 +252,7 @@ function refineMatch(target, reference, match, count, stride) {
     const a = scores[k - 1], b = scores[k], c = scores[k + 1];
     if (a + c < 2 * b) sub = (a - c) / (2 * (a - 2 * b + c));
   }
-  return { ...match, score: scores[k], delay: match.delay + reach - k - sub };
+  return { ...match, score: Math.min(1, scores[k]), delay: match.delay + reach - k - sub };
 }
 
 function windows(first, end, size, limit) {
@@ -498,11 +499,139 @@ async function repair(file, stream, originalRef, options, temp) {
     console.log(`  一致的分析片段 ${match.count} 个，最高匹配 ${match.score.toFixed(2)}，处理 ${applied.toFixed(2)} 秒`);
     if (uncertain >= 0.05) console.log(`  保留 ${uncertain.toFixed(2)} 秒参考有声但串音证据不足的片段`);
     if (peak > 1.000001) console.log(`  修复峰值 ${peak.toFixed(4)}，试听时请检查峰值失真`);
-    return { stream, target, repaired, sample };
+    return { stream, target, repaired, sample, statistics: { stream: stream.index, delayMs,
+      gainMatrix: matrix, matchingWindows: match.count, maxCorrelation: match.score,
+      processedSeconds: applied, uncertainSeconds: uncertain, peak } };
   } finally {
     fs.closeSync(target.fd);
     fs.closeSync(reference.fd);
   }
+}
+
+function directionEvidence(target, reference, match) {
+  const delta = Math.round(target.first - reference.first) - match.delay;
+  const first = Math.max(0, Math.ceil(-delta));
+  const end = Math.min(target.count, Math.floor(reference.count - delta));
+  const calibration = match.calibration.filter((start) => start >= first && start + match.size <= end).slice(0, 8);
+  const evidence = { anchors: 0, stableOverlap: 0, weakProjection: 0, independent: 0, examined: 0 };
+  if (calibration.length < 2 || end - first < target.rate * 1.4) return evidence;
+  const aligned = alignedReader(target, reference, match.delay);
+  const matrix = fitMatrix(target, reference, aligned, calibration, match.size);
+  const size = Math.round(target.rate * 0.45);
+  const positions = windows(first, end, size, 48);
+  // Always include the actual calibration region, including on long recordings.
+  for (const start of calibration) {
+    for (const at of [start, start + size]) {
+      if (at + size <= end && positions.every((p) => Math.abs(p - at) >= size * 0.9)) positions.push(at);
+    }
+  }
+  const observations = positions.map((start) => {
+    const y = readAudio(target, start, size);
+    const x = aligned(start, size);
+    const p = predict(x, matrix, size);
+    const stats = projection(y, p, 0, y.length);
+    let total = 0, rest = 0, ref = 0;
+    for (let i = 0; i < y.length; i++) { total += y[i] ** 2; rest += (y[i] - p[i]) ** 2; }
+    for (const sample of x) ref += sample ** 2;
+    return { total: total / y.length, residual: rest / Math.max(1e-20, total),
+      ref: ref / x.length, ...stats };
+  });
+  const peakP = Math.max(...observations.map((item) => item.power));
+  const peakX = Math.max(...observations.map((item) => item.ref));
+  const peakY = Math.max(...observations.map((item) => item.total));
+  const activity = Math.max(1e-9, peakP * 0.008);
+  for (const item of observations) {
+    if (item.power < activity) {
+      if (item.ref < Math.max(1e-10, peakX * 0.001) && item.total > Math.max(1e-8, peakY * 0.05)) {
+        evidence.independent++;
+      }
+      continue;
+    }
+    if (item.ratio >= 0.8 && item.ratio <= 1.2) {
+      if (item.residual <= 0.11 && item.corr >= 0.92) evidence.anchors++;
+      if (item.residual >= 0.26 && item.corr >= 0.25) evidence.stableOverlap++;
+    }
+    if (item.ratio < 0.68 && item.residual >= 0.25) evidence.weakProjection++;
+  }
+  return { ...evidence, examined: positions.length, matrix };
+}
+
+function directionalPair(a, b, maxDelay) {
+  const pair = { streams: [a.stream.index, b.stream.index] };
+  try {
+    const start = Math.max(0, Math.round(b.first - a.first) - Math.round(a.rate * maxDelay));
+    const end = Math.min(a.count, Math.round(b.first - a.first) + b.count + Math.round(a.rate * maxDelay));
+    const match = findDelay(a, b, [start, end], maxDelay);
+    const rate = a.rate;
+    const reversed = { ...match, delay: -match.delay,
+      calibration: match.calibration.map((at) => at + Math.round(a.first - b.first - match.delay)) };
+    const ab = directionEvidence(a, b, match);
+    const ba = directionEvidence(b, a, reversed);
+    const supports = (evidence, reverse) => evidence.anchors >= 2
+      && (evidence.independent >= 2 || (evidence.stableOverlap >= 3 && reverse.weakProjection >= 3));
+    const bToA = supports(ab, ba);
+    const aToB = supports(ba, ab);
+    const delayMs = match.delay * 1000 / rate;
+    Object.assign(pair, { status: 'ambiguous', delayMs, matchingWindows: match.count,
+      maxCorrelation: match.score, evidence: [
+        { reference: b.stream.index, target: a.stream.index, ...ab },
+        { reference: a.stream.index, target: b.stream.index, ...ba },
+      ] });
+    if (bToA !== aToB) {
+      pair.status = 'directional';
+      pair.edge = bToA ? { reference: b.stream.index, target: a.stream.index, delayMs }
+        : { reference: a.stream.index, target: b.stream.index, delayMs: -delayMs };
+    } else pair.reason = '有共享信号，但两条轨之间缺少唯一的混入方向证据';
+  } catch (error) {
+    pair.status = 'unmatched';
+    pair.reason = error.message.split('。')[0];
+  }
+  return pair;
+}
+
+function supportedAudio(stream) {
+  return stream.codec_name === 'aac' || pcmCodec.test(stream.codec_name);
+}
+
+async function detect(source, audio, maxDelay) {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'wavetidy-detect-'));
+  const rate = 16000;
+  const tracks = [];
+  const excluded = [];
+  const pairs = [];
+  try {
+    for (const stream of audio) {
+      const raw = path.join(temp, `${stream.index}.f64`);
+      if (!supportedAudio(stream)) {
+        excluded.push({ stream: stream.index, reason: `分析暂不支持 ${stream.codec_name}` });
+        continue;
+      }
+      try {
+        const decoded = await decode(source, stream, raw);
+        const analysis = await resample(decoded, rate, path.join(temp, `${stream.index}-analysis.f64`));
+        const fd = fs.openSync(analysis.file, 'r');
+        tracks.push({ ...analysis, fd, stream });
+      } catch (error) {
+        excluded.push({ stream: stream.index, reason: error.message });
+      } finally {
+        if (Number(stream.sample_rate) !== rate && fs.existsSync(raw)) fs.unlinkSync(raw);
+      }
+    }
+    for (const [i, a] of tracks.entries()) {
+      for (const b of tracks.slice(i + 1)) pairs.push(directionalPair(a, b, maxDelay));
+    }
+  } finally {
+    for (const track of tracks) fs.closeSync(track.fd);
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+  const edges = pairs.flatMap((pair) => pair.edge ? [pair.edge] : []);
+  const roots = new Set(edges.map((edge) => edge.reference));
+  const result = { analysisSampleRate: rate, excluded, pairs, proposal: null };
+  if (roots.size === 1) result.proposal = { reference: edges[0].reference, targets: edges };
+  else if (roots.size > 1) result.reason = '发现多个可能的参考轨，无法确定唯一参考轨';
+  else if (tracks.length < 2) result.reason = '可分析的 AAC / PCM 音轨不足两条';
+  else result.reason = '没有找到方向明确、可安全自动处理的串音';
+  return result;
 }
 
 async function preview(item, temp, input) {
@@ -520,8 +649,8 @@ async function preview(item, temp, input) {
   const clips = [original, restored, removed];
   while (true) {
     const answer = (await input.question('试听 1 原音 / 2 修复 / 3 减掉的声音 / Enter 继续 ［Q 取消］ ')).trim().toLowerCase();
-    if (answer === 'q') throw new Error('已取消');
-    if (!answer) return;
+    if (answer === 'q') return false;
+    if (!answer) return true;
     const clip = clips[Number(answer) - 1];
     if (!clip) continue;
     const media = path.join(temp, `preview-${stream.index}.f64`);
@@ -533,7 +662,7 @@ async function preview(item, temp, input) {
     } catch (error) {
       console.log(error.message);
       console.log('可按 Enter 跳过试听');
-      return;
+      return true;
     }
   }
 }
@@ -667,11 +796,27 @@ async function identicalPcm(source, destination, before, after) {
   return /^SHA256=[\da-f]{64}$/i.test(a.trim()) && a === b;
 }
 
+async function onlyChapterRateBoxChanged(source, destination, before, after) {
+  const extra = async (file, index) => {
+    const output = await run(ffprobe, ['-v', 'error', '-select_streams', String(index), '-show_streams',
+      '-show_entries', 'stream=extradata', '-show_data', '-data_dump_format', 'base64', '-of', 'json', file]);
+    const data = JSON.parse(output).streams[0]?.extradata;
+    return data ? Buffer.from(data, 'base64') : Buffer.alloc(0);
+  };
+  const [a, b] = await Promise.all([extra(source, before.index), extra(destination, after.index)]);
+  // The regenerated chapter text stream can omit FFmpeg's computed bitrate hint when write_btrt is disabled.
+  const box = a.subarray(a.length - 20);
+  return b.length > 0 && a.length === b.length + 20 && a.subarray(0, b.length).equals(b)
+    && box.readUInt32BE(0) === 20 && box.toString('ascii', 4, 8) === 'btrt'
+    && box.readUInt32BE(8) === 0 && box.readUInt32BE(12) === box.readUInt32BE(16);
+}
+
 async function verify(source, meta, destination, items, temp) {
   const output = await inspect(destination);
   if (output.streams.length !== meta.streams.length) throw new Error('流总数发生变化');
   const excluded = new Set(items.map((item) => item.stream.index));
   const excludedOutput = new Set();
+  let regeneratedChapterRateHint = false;
   for (const [i, before] of meta.streams.entries()) {
     const after = output.streams[i];
     const replaced = excluded.has(before.index);
@@ -680,7 +825,14 @@ async function verify(source, meta, destination, items, temp) {
       'color_range', 'color_space', 'color_transfer', 'color_primaries', 'field_order', 'sample_aspect_ratio'];
     if (!replaced) keys.push('extradata_hash', 'profile', 'codec_tag_string', 'pix_fmt', 'side_data_list');
     for (const key of keys) {
-      if (!isDeepStrictEqual(before[key], after[key])) throw new Error(`流 ${before.index} 的 ${key} 发生变化`);
+      if (isDeepStrictEqual(before[key], after[key])) continue;
+      if (key === 'extradata_hash' && meta.chapters.length && i === meta.streams.length - 1
+          && before.codec_name === 'bin_data' && before.codec_tag_string === 'text'
+          && await onlyChapterRateBoxChanged(source, destination, before, after)) {
+        regeneratedChapterRateHint = true;
+        continue;
+      }
+      throw new Error(`流 ${before.index} 的 ${key} 发生变化`);
     }
     if (before.id !== after.id || disposition(before) !== disposition(after)) {
       throw new Error(`流 ${before.index} 的轨道 ID 或标记发生变化`);
@@ -710,6 +862,7 @@ async function verify(source, meta, destination, items, temp) {
     if (entry.timeline !== test.timeline) throw new Error(`未替换流 ${entry.index} 的包时间戳发生变化`);
     if (entry.side !== test.side) throw new Error(`未替换流 ${entry.index} 的包标记或附带信息发生变化`);
   }
+  const verifiedAudio = [];
   for (const { stream, repaired } of items) {
     const afterStream = output.streams[meta.streams.indexOf(stream)];
     const verifiedFile = path.join(temp, `verified-${stream.index}.f64`);
@@ -718,11 +871,17 @@ async function verify(source, meta, destination, items, temp) {
     if (Math.abs(actual.first - repaired.first) > tolerance || Math.abs(actual.count - repaired.count) > tolerance) {
       throw new Error(`流 ${stream.index} 的播放起点或长度未保留（差 ${actual.first - repaired.first} / ${actual.count - repaired.count} 采样）`);
     }
-    verifyWaveform(repaired, actual, stream);
+    const aacReadbackErrorDb = verifyWaveform(repaired, actual, stream);
+    verifiedAudio.push({ stream: stream.index, samples: actual.count, startOffsetSamples: actual.first - repaired.first,
+      lengthDifferenceSamples: actual.count - repaired.count, aacReadbackErrorDb });
     fs.unlinkSync(verifiedFile);
   }
   console.log(`  ${before.length - repacketized} 条未替换流通过逐包 SHA-256、时间戳和轨道属性校验。`);
   if (repacketized) console.log(`  ${repacketized} 条 PCM 流的分包边界重建，原始样本字节和连续播放时间完全一致。`);
+  if (regeneratedChapterRateHint) console.log('  章节数据逐包匹配。重封装省略了章节轨的容器码率提示。');
+  return { unchangedPacketStreams: before.length - repacketized, repacketizedPcmStreams: repacketized,
+    chapters: output.chapters.length, attachmentStreams: output.streams.filter((stream) => stream.codec_type === 'attachment').length,
+    regeneratedChapterRateHint, repairedAudio: verifiedAudio };
 }
 
 function verifyWaveform(repaired, actual, stream) {
@@ -756,15 +915,20 @@ function verifyWaveform(repaired, actual, stream) {
       throw new Error(`流 ${stream.index} AAC 回读与修复音频差异过大（${difference.toFixed(1)} dB），可能存在时间偏移或编码问题`);
     }
     console.log(`  流 ${stream.index} AAC 回读误差能量 ${difference.toFixed(1)} dB（相对待编码音频）。`);
+    return difference;
   }
+  return null;
 }
 
-const help = `音轨修复 | 参考音轨相消
+const help = `WaveTidy | 参考音轨相消
 
-拖视频到「启动音轨修复.cmd」可试听。拖视频或文件夹到「直接处理.cmd」可直接导出。
-命令行可传入一个或多个文件路径，也可传入文件夹路径（扫描当前层）。
+拖视频到 WaveTidy.cmd 自动修复。WaveTidy-Review.cmd 可查看建议、手动选轨和试听。
+可传入一个或多个文件，也可传入文件夹（扫描当前层）。
 
 命令行选项
+  --auto              自动选轨并导出（默认），方向不明确时跳过
+  --review            自动分析，用户选择音轨并试听后决定是否导出
+  --report            保存自动分析与处理详情，报告为 JSON 文件
   --direct            选完轨直接处理，可处理多个视频
   --reference 1       参考流编号，以第一个可用视频所列编号为准
   --targets 2,3       待修流编号，可指定多个
@@ -783,6 +947,9 @@ function parse(args) {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === '--help' || arg === '-h') options.help = true;
+    else if (arg === '--auto') options.auto = true;
+    else if (arg === '--review') options.review = true;
+    else if (arg === '--report') options.report = true;
     else if (arg === '--direct') options.direct = true;
     else if (arg === '--export') options.export = true;
     else if (names.has(arg)) {
@@ -797,6 +964,14 @@ function parse(args) {
   if (options.export && (!options.files.length || !options.reference || !options.targets)) {
     throw new Error('--export 需要文件路径、--reference 和 --targets');
   }
+  if ([options.auto, options.review, options.direct, options.export].filter(Boolean).length > 1) {
+    throw new Error('--auto、--review、--direct、--export 请选择一种模式');
+  }
+  if (!options.review && !options.direct && !options.export && !options.reference && !options.targets) options.auto = true;
+  if ((options.auto || options.review) && (options.reference || options.targets)) {
+    throw new Error('命令行指定轨号请使用 --direct 或 --export。交互选轨可用 --review');
+  }
+  if (options.report && !options.auto && !options.review) throw new Error('--report 用于 --auto 或 --review');
   return options;
 }
 
@@ -820,10 +995,11 @@ function gather(paths, direct) {
       source = fs.realpathSync(source);
       const stat = fs.statSync(source);
       if (stat.isDirectory()) {
-        if (!direct) throw new Error('请把文件夹拖到「直接处理.cmd」来批量处理');
+        if (!direct) throw new Error('请把文件夹拖到 WaveTidy.cmd 来批量处理');
         const videos = fs.readdirSync(source, { withFileTypes: true }).filter((entry) => {
           const { ext, name } = path.parse(entry.name);
-          return entry.isFile() && containers.has(ext.toLowerCase()) && !name.endsWith(outputSuffix);
+          return entry.isFile() && containers.has(ext.toLowerCase()) && !name.endsWith(outputSuffix)
+            && !name.endsWith(legacyOutputSuffix);
         });
         if (!videos.length) throw new Error('文件夹当前层没有待处理的 MP4、MOV 或 MKV');
         videos.sort((a, b) => sort.compare(a.name, b.name));
@@ -876,9 +1052,9 @@ function routingDifference(route, audio) {
   return '';
 }
 
-async function processVideo(source, meta, reference, selected, destination, options, previewInput) {
+async function processVideo(source, meta, reference, selected, destination, options, previewInput, expected = []) {
   for (const stream of [reference, ...selected]) {
-    if (stream.codec_name !== 'aac' && !pcmCodec.test(stream.codec_name)) {
+    if (!supportedAudio(stream)) {
       throw new Error(`流 ${stream.index} 的 ${stream.codec_name} 超出 AAC / 常规整数与浮点 PCM 范围`);
     }
   }
@@ -887,25 +1063,29 @@ async function processVideo(source, meta, reference, selected, destination, opti
   let temp;
   let staging;
   try {
-    temp = fs.mkdtempSync(path.join(os.tmpdir(), 'audio-repair-'));
+    temp = fs.mkdtempSync(path.join(os.tmpdir(), 'wavetidy-repair-'));
     console.log('\n解码并分析参考轨…');
     const clean = await decode(source, reference, path.join(temp, 'reference.f64'));
     const items = [];
     for (const stream of selected) {
       console.log(`分析流 ${stream.index}…`);
       const item = await repair(source, stream, clean, options, temp);
+      const edge = expected.find((candidate) => candidate.target === stream.index);
+      if (edge && Math.abs(edge.delayMs - item.statistics.delayMs) > 0.4) {
+        throw new Error(`流 ${stream.index} 的全采样率复核与自动分析延迟不一致`);
+      }
       items.push(item);
-      if (previewInput) await preview(item, temp, previewInput);
+      if (previewInput && !await preview(item, temp, previewInput)) return null;
     }
     if (previewInput) {
       console.log(`\n输出到 ${destination}`);
-      if (!/^(y|yes|是)$/i.test((await previewInput.question('导出修复视频？［y / Enter 取消］ ')).trim())) return false;
+      if (!/^(y|yes|是)$/i.test((await previewInput.question('导出修复视频？［y / Enter 取消］ ')).trim())) return null;
     }
     console.log('\n重新封装并校验…');
-    staging = fs.mkdtempSync(path.join(path.dirname(destination), '.audio-repair-'));
+    staging = fs.mkdtempSync(path.join(path.dirname(destination), '.wavetidy-'));
     const candidate = path.join(staging, `candidate${ext}`);
     await mux(source, meta, items, candidate);
-    await verify(source, meta, candidate, items, temp);
+    const verification = await verify(source, meta, candidate, items, temp);
     try {
       fs.linkSync(candidate, destination);
     } catch (error) {
@@ -913,26 +1093,132 @@ async function processVideo(source, meta, reference, selected, destination, opti
       fs.copyFileSync(candidate, destination, fs.constants.COPYFILE_EXCL);
     }
     console.log(`修复完成\n${destination}`);
-    return true;
+    return { tracks: items.map((item) => item.statistics), verification };
   } finally {
     if (staging) fs.rmSync(staging, { recursive: true, force: true });
     if (temp) fs.rmSync(temp, { recursive: true, force: true });
   }
 }
 
+function outputPath(source, options) {
+  const ext = path.extname(source);
+  return path.resolve(options.output || `${source.slice(0, -ext.length)}${outputSuffix}${ext}`);
+}
+
+function writeReport(source, report) {
+  const body = `${JSON.stringify(report, null, 2)}\n`;
+  let number = 1;
+  while (true) {
+    const suffix = number === 1 ? '' : `-${number}`;
+    const file = `${source}.wavetidy-report${suffix}.json`;
+    try {
+      fs.writeFileSync(file, body, { flag: 'wx' });
+      return file;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      number++;
+    }
+  }
+}
+
+async function chooseAction(source, audio, detection, options, input) {
+  const { proposal } = detection;
+  if (proposal) console.log(`建议参考流 ${proposal.reference}，待修流 ${proposal.targets.map((item) => item.target).join(', ')}`);
+  else console.log(detection.reason);
+  if (options.auto) return proposal ? { proposal, selection: 'automatic' } : null;
+  for (const pair of detection.pairs.filter((item) => item.status === 'ambiguous')) {
+    console.log(`  流 ${pair.streams.join('、')} 有共享信号（最高相关 ${pair.maxCorrelation.toFixed(2)}），方向不确定。`);
+  }
+  if (audio.length < 2) return null;
+  const question = proposal ? 'Enter 使用建议 / M 手动选轨 / S 跳过 ' : 'M 手动选轨 / Enter 跳过 ';
+  for (;;) {
+    const answer = (await input.question(question)).trim().toLowerCase();
+    if (answer === 's' || (!answer && !proposal)) return null;
+    if (!answer) return { proposal, selection: 'suggested' };
+    if (answer === 'm') {
+      const route = await selectTracks(source, audio, options, input);
+      const [reference, ...targets] = route.slots.map((slot) => audio[slot].index);
+      return { proposal: { reference, targets: targets.map((target) => ({ target })) }, selection: 'manual' };
+    }
+  }
+}
+
+async function automatic(entries, options, input) {
+  const results = [];
+  let reportErrors = 0;
+  for (const [index, { source, error }] of entries.entries()) {
+    console.log(`\n[${index + 1}/${entries.length}] ${source}`);
+    const result = { schema: 1, project: 'WaveTidy', source, mode: options.auto ? 'auto' : 'review',
+      settings: { maxDelaySeconds: options.maxDelay, fit: options.fit ?? null, range: options.range ?? null }, status: 'skipped' };
+    results.push(result);
+    try {
+      if (error) throw new Error(error);
+      const meta = await inspect(source);
+      const audio = meta.streams.filter((stream) => stream.codec_type === 'audio');
+      result.audio = audio.map((stream) => ({ stream: stream.index, codec: stream.codec_name,
+        sampleRate: Number(stream.sample_rate), channels: stream.channels, name: trackLabel(stream)[0],
+        language: trackLabel(stream)[1] }));
+      const destination = outputPath(source, options);
+      if (fs.existsSync(destination)) {
+        result.reason = `输出已存在：${destination}`;
+        continue;
+      }
+      console.log(`分析 ${audio.length} 条音轨之间的串音关系…`);
+      result.detection = await detect(source, audio, options.maxDelay);
+      const choice = await chooseAction(source, audio, result.detection, options, input);
+      if (!choice) {
+        result.reason = options.auto ? result.detection.reason : '用户跳过';
+        continue;
+      }
+      result.choice = choice;
+      const [reference, ...targets] = [choice.proposal.reference, ...choice.proposal.targets.map((item) => item.target)]
+        .map((streamIndex) => audio.find((stream) => stream.index === streamIndex));
+      const expected = choice.selection === 'manual' ? [] : choice.proposal.targets;
+      const repaired = await processVideo(source, meta, reference, targets, destination, options,
+        options.review ? input : null, expected);
+      if (!repaired) { result.reason = '用户取消导出'; continue; }
+      result.status = 'repaired';
+      result.output = destination;
+      result.repair = repaired;
+    } catch (error) {
+      result.status = 'failed';
+      result.reason = error.message;
+    } finally {
+      if (result.reason) console.log(`${result.status === 'failed' ? '失败' : '跳过'}：${result.reason}`);
+      if (options.report && !error) {
+        try { console.log(`报告 ${writeReport(source, result)}`); }
+        catch (error) { console.error(`报告保存失败：${error.message}`); reportErrors++; }
+      }
+    }
+  }
+  const count = (status) => results.filter((result) => result.status === status).length;
+  console.log(`\n处理结束。成功 ${count('repaired')}，跳过 ${count('skipped')}，失败 ${count('failed')}。`);
+  for (const result of results) {
+    if (result.reason) console.log(`  ${path.basename(result.source)} · ${result.reason.split('\n')[0]}`);
+  }
+  if (count('failed') || reportErrors) process.exitCode = 1;
+}
+
 async function main() {
   const options = parse(process.argv.slice(2));
   if (options.help) { console.log(help); return; }
   const direct = options.direct || options.export;
-  const input = options.export ? null : readline.createInterface({ input: process.stdin, output: process.stdout });
+  const scanning = options.auto || options.review;
+  const input = (options.export || (options.auto && options.files.length)) ? null
+    : readline.createInterface({ input: process.stdin, output: process.stdout });
   try {
-    const values = options.files.length ? options.files : typedPaths(await input.question(direct
+    const values = options.files.length ? options.files : typedPaths(await input.question(direct || scanning
       ? '拖入或输入视频或文件夹路径 ［Enter 退出］ ' : '拖入或输入视频路径 ［Enter 退出］ '));
     if (!values.length) return;
-    const entries = gather(values, direct);
+    const entries = gather(values, direct || scanning);
     const batch = entries.length > 1;
-    if (batch && !direct) throw new Error('批量处理请使用「直接处理.cmd」或 --direct');
     if (batch && options.output) throw new Error('--output 只用于单个视频');
+    if (scanning) {
+      if (options.auto) input?.close();
+      await automatic(entries, options, input);
+      return;
+    }
+    if (batch && !direct) throw new Error('批量处理请使用 WaveTidy.cmd 或 --direct');
     let route;
     let success = 0;
     const issues = [];
@@ -959,8 +1245,7 @@ async function main() {
         if (difference) { record('跳过', source, difference); continue; }
       }
       const [reference, ...targets] = route.slots.map((slot) => audio[slot]);
-      const ext = path.extname(source);
-      const destination = path.resolve(options.output || `${source.slice(0, -ext.length)}${outputSuffix}${ext}`);
+      const destination = outputPath(source, options);
       if (fs.existsSync(destination)) { record('跳过', source, `输出已存在：${destination}`); continue; }
       if (batch) console.log(`  参考流 ${reference.index}，待修流 ${targets.map((stream) => stream.index).join(', ')}`);
       try {

@@ -1,0 +1,4 @@
+node_modules/
+tests/scratch/
+*-WaveTidy.*
+*.wavetidy-report*.json
