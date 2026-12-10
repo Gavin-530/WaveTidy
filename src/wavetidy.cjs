@@ -688,6 +688,8 @@ async function mux(source, meta, items, destination) {
   args.push('-map_metadata', '0', '-map_chapters', '0', '-c', 'copy', '-avoid_negative_ts', 'disabled');
   for (const [order, stream] of streams.entries()) {
     args.push(`-map_metadata:s:${order}`, `0:s:${stream.index}`, `-disposition:${order}`, disposition(stream));
+    // FFmpeg reads MOV/MP4 track titles as "name" but writes them from "title".
+    if (iso && stream.tags?.name) args.push(`-metadata:s:${order}`, `title=${stream.tags.name}`);
     const id = Number(stream.id);
     if (iso && Number.isSafeInteger(id) && id > 0) args.push('-streamid', `${order}:${id}`);
   }
@@ -1021,15 +1023,17 @@ function gather(paths, direct) {
 }
 
 function trackLabel(stream) {
-  const { title, handler_name: handler, language } = stream.tags || {};
+  const { title, name, handler_name: handler, language } = stream.tags || {};
   const customHandler = /^(?:SoundHandler|Core Media Audio|AudioHandler)$/i.test(handler || '') ? '' : handler;
-  return [(title || customHandler || '').trim(), language === 'und' ? '' : (language || '')];
+  return [(title || name || customHandler || '').trim(), language === 'und' ? '' : (language || '')];
 }
 
 async function selectTracks(source, audio, options, input) {
   console.log(`\n${path.basename(source)} 音轨列表（流编号）`);
   for (const stream of audio) {
-    console.log(`  ${stream.index}  ${stream.codec_name}  ${stream.sample_rate} Hz  ${stream.channels} 声道  ${stream.tags?.language || ''}  ${stream.tags?.title || stream.tags?.handler_name || ''}`);
+    const [name, language] = trackLabel(stream);
+    const labels = [name, language].filter(Boolean).join('  ');
+    console.log(`  ${stream.index}  ${stream.codec_name}  ${stream.sample_rate} Hz  ${stream.channels} 声道  ${labels}`.trimEnd());
   }
   const ref = (options.reference ?? await input.question('独立参考轨编号 ')).trim();
   const targets = (options.targets ?? await input.question('待修轨编号，多个用逗号隔开 ')).trim().split(/[,，\s]+/);

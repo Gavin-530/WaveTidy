@@ -131,7 +131,7 @@ async function main() {
     fs.writeFileSync(subtitle, '1\n00:00:01,000 --> 00:00:02,000\nCaption to preserve\n');
     fs.writeFileSync(attachment, 'Matroska attachment to preserve\n');
     fs.writeFileSync(chapters, ';FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=12800\ntitle=Opening\n');
-    function mux(name, audio, variant = '') {
+    function mux(name, audio, variant = '', trackNames = []) {
       const dest = path.join(videos, name);
       const extras = [];
       if (variant === 'aac') extras.push('-i', subtitle, '-i', chapters);
@@ -141,6 +141,7 @@ async function main() {
         ...(variant === 'aac' ? ['-c:a', 'aac', '-b:a', '288k', '-map', `${audio.length + 1}:s`, '-c:s', 'mov_text',
           '-map_chapters', String(audio.length + 2)] : ['-c:a', 'pcm_s24le']),
         ...(variant === 'attachment' ? ['-attach', attachment, '-metadata:s:t:0', 'mimetype=text/plain'] : []),
+        ...trackNames.flatMap((title, index) => [`-metadata:s:a:${index}`, `title=${title}`]),
         '-metadata', 'title=Preserve title', '-metadata:s:a:0', 'language=eng', '-copyts',
         '-avoid_negative_ts', 'disabled', dest]);
       return dest;
@@ -148,8 +149,9 @@ async function main() {
     const broken = path.join(videos, '00-corrupt.mp4');
     fs.writeFileSync(broken, 'not an MP4');
     const pcm = mux('01-multiple.mkv', ['reference', 'mix', 'second'], 'attachment');
-    const partial = mux('02-partial.mov', ['reference', 'partial']);
-    const aac = mux('03-aac.mp4', ['reference', 'mix'], 'aac');
+    const trackNames = ['Main (OBS)', '语音（待修轨）'];
+    const partial = mux('02-partial.mov', ['reference', 'partial'], '', trackNames);
+    const aac = mux('03-aac.mp4', ['reference', 'mix'], 'aac', trackNames);
     const reversed = mux('04-reversed.mov', ['mix', 'reference']);
     const duplicate = mux('05-duplicate.mov', ['reference', 'reference']);
     const unrelated = mux('06-unrelated.mov', ['reference', 'clean']);
@@ -164,6 +166,9 @@ async function main() {
     assert.deepEqual(multi.choice.proposal.targets.map((edge) => edge.target), [2, 3]);
     assert.equal(multi.repair.verification.attachmentStreams, 1);
     assert.equal(readReport(aac).repair.verification.chapters, 1);
+    for (const file of [partial, aac]) {
+      assert.deepEqual(readReport(file).audio.map((track) => track.name), trackNames);
+    }
     assert.equal(readReport(reversed).choice.proposal.reference, 2);
     assert.equal(readReport(reversed).choice.proposal.targets[0].target, 1);
     assert.equal(readReport(duplicate).detection.pairs[0].status, 'ambiguous');
