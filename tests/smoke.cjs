@@ -90,14 +90,11 @@ function assertSamplesEqual(expected, observed) {
   }
 }
 
-function reviewManual(source, destination) {
-  const expected = [['M 手动选轨', 'm'], ['独立参考轨编号', '1'], ['待修轨编号', '2'],
-    ['试听 1 原音', ''], ['导出修复视频', '']];
+function interact(args, expected) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [cli, source, '--review', '--report', '--max-delay', '0.1',
-      '--output', destination], { windowsHide: true });
+    const child = spawn(process.execPath, [cli, ...args], { windowsHide: true });
     let step = 0, output = '', pending = '';
-    const timer = setTimeout(() => { child.kill(); reject(new Error(`Review timed out\n${output}`)); }, 30000);
+    const timer = setTimeout(() => { child.kill(); reject(new Error(`Interactive run timed out\n${output}`)); }, 30000);
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (part) => {
       output += part;
@@ -113,8 +110,8 @@ function reviewManual(source, destination) {
     child.on('error', reject);
     child.on('close', (code) => {
       clearTimeout(timer);
-      if (code !== 0 || step !== expected.length) reject(new Error(`Review failed\n${output}`));
-      else resolve();
+      if (code !== 0 || step !== expected.length) reject(new Error(`Interactive run failed\n${output}`));
+      else resolve(output);
     });
   });
 }
@@ -155,10 +152,10 @@ async function main() {
     const reversed = mux('04-reversed.mov', ['mix', 'reference']);
     const duplicate = mux('05-duplicate.mov', ['reference', 'reference']);
     const unrelated = mux('06-unrelated.mov', ['reference', 'clean']);
-    const conflict = mux('07-conflict.mkv', ['reference', 'reference', 'mix']);
+    const conflict = mux('07-conflict.mkv', ['reference', 'reference', 'mix', 'clean']);
     const originalHash = createHash('sha256').update(fs.readFileSync(pcm)).digest('hex');
 
-    const batch = command(process.execPath, [cli, videos, '--report', '--max-delay', '0.1'], 1);
+    const batch = command(process.execPath, [cli, videos, '--auto', '--manual-fallback', '--report', '--max-delay', '0.1'], 1);
     assert.match(batch, /成功 4，跳过 3，失败 1/);
     assert.equal(readReport(broken).status, 'failed');
     const multi = readReport(pcm);
@@ -188,11 +185,28 @@ async function main() {
     assert(improvementDb >= 7, `AAC improvement ${improvementDb.toFixed(2)} dB`);
 
     const review = path.join(temp, 'review-cancelled.mov');
-    await reviewManual(duplicate, review);
+    await interact([duplicate, '--review', '--report', '--max-delay', '0.1', '--output', review],
+      [['M 手动选轨', 'm'], ['独立参考轨编号', '1'], ['待修轨编号', '2'],
+        ['试听 1 原音', ''], ['导出修复视频', '']]);
     assert(!fs.existsSync(review));
     assert.equal(readReport(duplicate, '-2').status, 'skipped');
     assert.equal(readReport(duplicate, '-2').choice.selection, 'manual');
     assert.equal(readReport(duplicate).mode, 'auto');
+
+    const fallback = path.join(temp, 'fallback.mkv');
+    const fallbackOutput = await interact([conflict, '--auto', '--manual-fallback', '--report', '--max-delay', '0.1',
+      '--output', fallback], [['M 手动选轨', 'm'], ['独立参考轨编号', '2'], ['待修轨编号', '3,4'],
+      ['Enter 重新选轨', ''], ['独立参考轨编号', '2'], ['待修轨编号', '3'],
+      ['试听 1 原音', ''], ['导出修复视频', 'y']]);
+    assert.match(fallbackOutput, /候选参考流 1 → 待修流 3/);
+    assert.match(fallbackOutput, /候选参考流 2 → 待修流 3/);
+    assert.match(fallbackOutput, /参考轨 2 → 待修轨 4：没有找到重复出现的可靠延迟/);
+    const fallbackReport = readReport(conflict, '-2');
+    assert.equal(fallbackReport.status, 'repaired');
+    assert.deepEqual(fallbackReport.choice, {
+      proposal: { reference: 2, targets: [{ target: 3 }] }, selection: 'manual',
+    });
+    assertSamplesEqual(clean, decode(fallback, 3, temp));
 
     const manual = path.join(temp, 'manual.mov');
     command(process.execPath, [cli, partial, '--reference', '1', '--targets', '2', '--export',

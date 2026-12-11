@@ -924,11 +924,13 @@ function verifyWaveform(repaired, actual, stream) {
 
 const help = `WaveTidy | 参考音轨相消
 
-拖视频到 WaveTidy.cmd 自动修复。WaveTidy-Review.cmd 可查看建议、手动选轨和试听。
+拖单个视频到 WaveTidy.cmd 自动修复，选轨不明确时可手动选轨和试听。
+WaveTidy-Review.cmd 可在导出前检查自动建议或手动选轨。
 可传入一个或多个文件，也可传入文件夹（扫描当前层）。
 
 命令行选项
   --auto              自动选轨并导出（默认），方向不明确时跳过
+  --manual-fallback   自动处理单个视频时，选轨不明确即可手动选择并试听
   --review            自动分析，用户选择音轨并试听后决定是否导出
   --report            保存自动分析与处理详情，报告为 JSON 文件
   --direct            选完轨直接处理，可处理多个视频
@@ -950,6 +952,7 @@ function parse(args) {
     const arg = args[i];
     if (arg === '--help' || arg === '-h') options.help = true;
     else if (arg === '--auto') options.auto = true;
+    else if (arg === '--manual-fallback') options.manualFallback = true;
     else if (arg === '--review') options.review = true;
     else if (arg === '--report') options.report = true;
     else if (arg === '--direct') options.direct = true;
@@ -973,6 +976,7 @@ function parse(args) {
   if ((options.auto || options.review) && (options.reference || options.targets)) {
     throw new Error('命令行指定轨号请使用 --direct 或 --export。交互选轨可用 --review');
   }
+  if (options.manualFallback && !options.auto) throw new Error('--manual-fallback 用于自动模式');
   if (options.report && !options.auto && !options.review) throw new Error('--report 用于 --auto 或 --review');
   return options;
 }
@@ -1007,7 +1011,7 @@ function gather(paths, direct) {
         videos.sort((a, b) => sort.compare(a.name, b.name));
         for (const entry of videos) {
           const video = path.join(source, entry.name);
-          entries.set(video, { source: video });
+          entries.set(video, { source: video, fromDirectory: true });
         }
       } else {
         if (!stat.isFile() || !containers.has(path.extname(source).toLowerCase())) {
@@ -1125,25 +1129,46 @@ function writeReport(source, report) {
   }
 }
 
+async function chooseManualTracks(source, audio, detection, options, input) {
+  console.log('参考轨提供要减掉的声音，待修轨是要从中减掉这段声音的音轨。');
+  for (;;) {
+    const route = await selectTracks(source, audio, options, input);
+    const [reference, ...targets] = route.slots.map((slot) => audio[slot].index);
+    const unmatched = detection.pairs.filter((pair) => pair.status === 'unmatched'
+      && pair.streams.includes(reference) && targets.some((target) => pair.streams.includes(target)));
+    if (unmatched.length) {
+      console.log('自动分析未找到以下组合的可靠匹配：');
+      for (const { streams, reason } of unmatched) {
+        const target = streams.find((stream) => stream !== reference);
+        console.log(`  参考轨 ${reference} → 待修轨 ${target}：${reason}`);
+      }
+      const answer = (await input.question('Enter 重新选轨 / T 仍然尝试 / S 跳过 ')).trim().toLowerCase();
+      if (answer === 's') return null;
+      if (answer !== 't') continue;
+    }
+    return { proposal: { reference, targets: targets.map((target) => ({ target })) }, selection: 'manual' };
+  }
+}
+
 async function chooseAction(source, audio, detection, options, input) {
   const { proposal } = detection;
   if (proposal) console.log(`建议参考流 ${proposal.reference}，待修流 ${proposal.targets.map((item) => item.target).join(', ')}`);
   else console.log(detection.reason);
-  if (options.auto) return proposal ? { proposal, selection: 'automatic' } : null;
-  for (const pair of detection.pairs.filter((item) => item.status === 'ambiguous')) {
-    console.log(`  流 ${pair.streams.join('、')} 有共享信号（最高相关 ${pair.maxCorrelation.toFixed(2)}），方向不确定。`);
+  if (options.auto && proposal) return { proposal, selection: 'automatic' };
+  if (!input || audio.length < 2) return null;
+  for (const pair of detection.pairs) {
+    if (!proposal && pair.edge) {
+      console.log(`  候选参考流 ${pair.edge.reference} → 待修流 ${pair.edge.target}`);
+    } else if (pair.status === 'ambiguous') {
+      console.log(`  流 ${pair.streams.join('、')} 有共享信号（最高相关 ${pair.maxCorrelation.toFixed(2)}），方向不确定。`);
+    }
   }
-  if (audio.length < 2) return null;
   const question = proposal ? 'Enter 使用建议 / M 手动选轨 / S 跳过 ' : 'M 手动选轨 / Enter 跳过 ';
   for (;;) {
     const answer = (await input.question(question)).trim().toLowerCase();
     if (answer === 's' || (!answer && !proposal)) return null;
     if (!answer) return { proposal, selection: 'suggested' };
-    if (answer === 'm') {
-      const route = await selectTracks(source, audio, options, input);
-      const [reference, ...targets] = route.slots.map((slot) => audio[slot].index);
-      return { proposal: { reference, targets: targets.map((target) => ({ target })) }, selection: 'manual' };
-    }
+    if (answer === 'm') return chooseManualTracks(source, audio, detection, options, input);
   }
 }
 
@@ -1171,7 +1196,7 @@ async function automatic(entries, options, input) {
       result.detection = await detect(source, audio, options.maxDelay);
       const choice = await chooseAction(source, audio, result.detection, options, input);
       if (!choice) {
-        result.reason = options.auto ? result.detection.reason : '用户跳过';
+        result.reason = input && audio.length >= 2 ? '用户跳过' : result.detection.reason;
         continue;
       }
       result.choice = choice;
@@ -1179,7 +1204,7 @@ async function automatic(entries, options, input) {
         .map((streamIndex) => audio.find((stream) => stream.index === streamIndex));
       const expected = choice.selection === 'manual' ? [] : choice.proposal.targets;
       const repaired = await processVideo(source, meta, reference, targets, destination, options,
-        options.review ? input : null, expected);
+        choice.selection === 'automatic' ? null : input, expected);
       if (!repaired) { result.reason = '用户取消导出'; continue; }
       result.status = 'repaired';
       result.output = destination;
@@ -1208,9 +1233,10 @@ async function main() {
   if (options.help) { console.log(help); return; }
   const direct = options.direct || options.export;
   const scanning = options.auto || options.review;
-  const input = (options.export || (options.auto && options.files.length)) ? null
-    : readline.createInterface({ input: process.stdin, output: process.stdout });
+  const openInput = () => readline.createInterface({ input: process.stdin, output: process.stdout });
+  let input;
   try {
+    if (!options.files.length) input = openInput();
     const values = options.files.length ? options.files : typedPaths(await input.question(direct || scanning
       ? '拖入或输入视频或文件夹路径 ［Enter 退出］ ' : '拖入或输入视频路径 ［Enter 退出］ '));
     if (!values.length) return;
@@ -1218,10 +1244,16 @@ async function main() {
     const batch = entries.length > 1;
     if (batch && options.output) throw new Error('--output 只用于单个视频');
     if (scanning) {
-      if (options.auto) input?.close();
+      const singleVideo = values.length === 1 && entries.length === 1 && !entries[0].fromDirectory;
+      if (options.review || (options.manualFallback && singleVideo)) input ??= openInput();
+      else {
+        input?.close();
+        input = null;
+      }
       await automatic(entries, options, input);
       return;
     }
+    if (!options.export) input ??= openInput();
     if (batch && !direct) throw new Error('批量处理请使用 WaveTidy.cmd 或 --direct');
     let route;
     let success = 0;
