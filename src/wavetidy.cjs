@@ -7,6 +7,7 @@ const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const readline = require('node:readline/promises');
 const { isDeepStrictEqual } = require('node:util');
+const { preserveCopy, sameFileVersion } = require('./preserve.cjs');
 
 const containers = new Set(['.mp4', '.mov', '.mkv']);
 const outputSuffix = '-WaveTidy';
@@ -671,6 +672,18 @@ function disposition(stream) {
   return Object.entries(stream.disposition || {}).filter(([, active]) => active).map(([name]) => name).join('+') || '0';
 }
 
+function audioEncoding(stream, specifier) {
+  const args = [`-c${specifier}`, stream.codec_name];
+  if (stream.codec_name === 'aac') {
+    const original = Number(stream.bit_rate) || 0;
+    const bitrate = Math.min(Math.max(original, 144000 * stream.channels),
+      5.75 * Number(stream.sample_rate) * stream.channels);
+    args.push(`-profile${specifier}`, 'aac_low', `-b${specifier}`, String(Math.round(bitrate)),
+      `-aac_pns${specifier}`, '0', `-aac_is${specifier}`, '0');
+  }
+  return args;
+}
+
 async function mux(source, meta, items, destination) {
   const iso = path.extname(source).toLowerCase() !== '.mkv';
   const last = meta.streams.at(-1);
@@ -695,13 +708,7 @@ async function mux(source, meta, items, destination) {
   }
   for (const { stream, repaired } of items) {
     const order = streams.indexOf(stream);
-    args.push(`-c:${order}`, stream.codec_name, `-enc_time_base:${order}`, `1/${repaired.rate}`);
-    if (stream.codec_name === 'aac') {
-      const original = Number(stream.bit_rate) || 0;
-      const bitrate = Math.min(Math.max(original, 144000 * repaired.channels), 5.75 * repaired.rate * repaired.channels);
-      args.push(`-profile:${order}`, 'aac_low', `-b:${order}`, String(Math.round(bitrate)),
-        `-aac_pns:${order}`, '0', `-aac_is:${order}`, '0');
-    }
+    args.push(...audioEncoding(stream, `:${order}`), `-enc_time_base:${order}`, `1/${repaired.rate}`);
   }
   if (iso) {
     args.push('-use_stream_ids_as_track_ids', '1', '-use_editlist', '1', '-write_tmcd', '0');
@@ -721,6 +728,52 @@ async function mux(source, meta, items, destination) {
     if (Object.keys(meta.format.tags || {}).some((key) => !standard.has(key))) args.push('-movflags', 'use_metadata_tags');
   }
   await run(ffmpeg, [...args, destination]);
+}
+
+function packetFields(line) {
+  return Object.fromEntries(line.split(/(?<!\\)\|/).map((field) => {
+    const equals = field.indexOf('=');
+    return [field.slice(0, equals), field.slice(equals + 1)];
+  }));
+}
+
+async function exportPreserving(source, items, destination, temp, sourceVersion) {
+  const matroska = path.extname(source).toLowerCase() === '.mkv';
+  const tracks = [];
+  for (const { stream, repaired } of items) {
+    const pcm = stream.codec_name !== 'aac';
+    const format = pcm ? stream.codec_name.slice(4) : 'mp4';
+    const file = path.join(temp, `replacement-${stream.index}.${pcm ? 'pcm' : 'm4a'}`);
+    const inputTime = pcm ? [] : ['-itsoffset', String(repaired.first / repaired.rate)];
+    const muxOptions = pcm ? [] : ['-avoid_negative_ts', 'disabled', '-use_editlist', '1'];
+    await run(ffmpeg, ['-v', 'error', '-xerror', '-nostdin', '-n', '-copyts', ...inputTime, ...rawInput(repaired),
+      '-map', '0:a:0', ...audioEncoding(stream, ':a'), '-enc_time_base:a', `1/${repaired.rate}`,
+      ...muxOptions, '-f', format, file]);
+    if (!pcm) {
+      const [encoded] = (await inspect(file)).streams;
+      const keys = ['codec_name', 'profile', 'sample_rate', 'channels', 'channel_layout', 'time_base', 'extradata_hash'];
+      if (!encoded || !stream.extradata_hash || keys.some((key) => encoded[key] !== stream[key])) {
+        throw new Error(`无法保留原封装：流 ${stream.index} 的 AAC 解码配置与原样本描述不兼容`);
+      }
+    }
+    tracks.push({ stream, file, count: repaired.count,
+      frameBytes: pcm ? Number(format.match(/\d+/)[0]) / 8 * repaired.channels : 0 });
+  }
+  let packets;
+  if (matroska) {
+    packets = [];
+    const selected = new Set(tracks.map(({ stream }) => stream.index));
+    await run(ffprobe, ['-v', 'error', '-select_streams', 'a', '-show_packets', '-show_data_hash', 'sha256',
+      '-show_entries', 'packet=stream_index,pos,size,data_hash', '-of', 'compact=p=0:nk=0', source], {
+      stdout(line) {
+        if (!line) return;
+        const fields = packetFields(line);
+        const index = Number(fields.stream_index);
+        if (selected.has(index)) packets.push({ index, pos: Number(fields.pos), size: Number(fields.size), hash: fields.data_hash });
+      },
+    });
+  }
+  return preserveCopy(source, destination, tracks, packets, sourceVersion);
 }
 
 function tags(value, scope) {
@@ -760,10 +813,7 @@ async function packetSignatures(file, streams, excluded) {
     '-of', 'compact=p=0:nk=0', file], {
     stdout(line) {
       if (!line) return;
-      const fields = Object.fromEntries(line.split(/(?<!\\)\|/).map((field) => {
-        const equals = field.indexOf('=');
-        return [field.slice(0, equals), field.slice(equals + 1)];
-      }));
+      const fields = packetFields(line);
       const state = states.get(fields.stream_index);
       if (!state) return;
       if (!fields.data_hash) throw new Error(`无法校验流 ${fields.stream_index} 的包内容`);
@@ -813,7 +863,7 @@ async function onlyChapterRateBoxChanged(source, destination, before, after) {
     && box.readUInt32BE(8) === 0 && box.readUInt32BE(12) === box.readUInt32BE(16);
 }
 
-async function verify(source, meta, destination, items, temp) {
+async function verify(source, meta, destination, items, temp, copyPatched = false) {
   const output = await inspect(destination);
   if (output.streams.length !== meta.streams.length) throw new Error('流总数发生变化');
   const excluded = new Set(items.map((item) => item.stream.index));
@@ -851,13 +901,21 @@ async function verify(source, meta, destination, items, temp) {
     }
     verifyTags(before.tags, after.tags, `章节 ${i + 1}`, 'chapter');
   }
-  const [before, after] = await Promise.all([packetSignatures(source, meta.streams, excluded),
-    packetSignatures(destination, output.streams, excludedOutput)]);
+  const [before, after] = await Promise.all([packetSignatures(source, meta.streams, copyPatched ? new Set() : excluded),
+    packetSignatures(destination, output.streams, copyPatched ? new Set() : excludedOutput)]);
   let repacketized = 0;
   for (const [i, entry] of before.entries()) {
     const test = after[i];
+    if (copyPatched && excluded.has(entry.index)) {
+      if (entry.count !== test.count || entry.timeline !== test.timeline || entry.side !== test.side) {
+        throw new Error(`修复流 ${entry.index} 沿用的包时间戳、标记或附带信息发生变化`);
+      }
+      continue;
+    }
     if (entry.count !== test.count || entry.payload !== test.payload) {
-      if (!await identicalPcm(source, destination, entry, test)) throw new Error(`未替换流 ${entry.index} 的媒体包发生变化`);
+      if (copyPatched || !await identicalPcm(source, destination, entry, test)) {
+        throw new Error(`未替换流 ${entry.index} 的媒体包发生变化`);
+      }
       repacketized++;
       continue;
     }
@@ -878,10 +936,11 @@ async function verify(source, meta, destination, items, temp) {
       lengthDifferenceSamples: actual.count - repaired.count, aacReadbackErrorDb });
     fs.unlinkSync(verifiedFile);
   }
-  console.log(`  ${before.length - repacketized} 条未替换流通过逐包 SHA-256、时间戳和轨道属性校验。`);
+  const unchangedPacketStreams = meta.streams.length - excluded.size - repacketized;
+  console.log(`  ${unchangedPacketStreams} 条未替换流通过逐包 SHA-256、时间戳和轨道属性校验。`);
   if (repacketized) console.log(`  ${repacketized} 条 PCM 流的分包边界重建，原始样本字节和连续播放时间完全一致。`);
   if (regeneratedChapterRateHint) console.log('  章节数据逐包匹配。重封装省略了章节轨的容器码率提示。');
-  return { unchangedPacketStreams: before.length - repacketized, repacketizedPcmStreams: repacketized,
+  return { unchangedPacketStreams, repacketizedPcmStreams: repacketized,
     chapters: output.chapters.length, attachmentStreams: output.streams.filter((stream) => stream.codec_type === 'attachment').length,
     regeneratedChapterRateHint, repairedAudio: verifiedAudio };
 }
@@ -941,6 +1000,7 @@ WaveTidy-Review.cmd 可在导出前检查自动建议或手动选轨。
   --max-delay 2       搜索的最大正负延迟秒数，默认 2，范围 0.01 到 10
   --output 路径       指定单个视频的输出路径，扩展名与源文件相同
   --export            直接处理，需明确提供路径、--reference 与 --targets
+  --remux             允许重建容器结构，使用普通重新封装导出
   --help              显示帮助
 `;
 
@@ -957,6 +1017,7 @@ function parse(args) {
     else if (arg === '--report') options.report = true;
     else if (arg === '--direct') options.direct = true;
     else if (arg === '--export') options.export = true;
+    else if (arg === '--remux') options.remux = true;
     else if (names.has(arg)) {
       const value = args[++i];
       if (!value || value.startsWith('--')) throw new Error(`${arg} 缺少参数`);
@@ -1068,6 +1129,10 @@ async function processVideo(source, meta, reference, selected, destination, opti
   }
   const ext = path.extname(source);
   if (path.extname(destination).toLowerCase() !== ext.toLowerCase()) throw new Error('输出需要使用原封装扩展名');
+  if (!options.remux && ext.toLowerCase() === '.mkv' && selected.some((stream) => stream.codec_name === 'aac')) {
+    throw new Error('无法保留原封装：目前 Matroska 局部替换只支持定长 PCM');
+  }
+  const sourceVersion = options.remux ? null : fs.statSync(source, { bigint: true });
   let temp;
   let staging;
   try {
@@ -1089,11 +1154,22 @@ async function processVideo(source, meta, reference, selected, destination, opti
       console.log(`\n输出到 ${destination}`);
       if (!/^(y|yes|是)$/i.test((await previewInput.question('导出修复视频？［y / Enter 取消］ ')).trim())) return null;
     }
-    console.log('\n重新封装并校验…');
+    console.log(options.remux ? '\n重新封装并校验…' : '\n复制原文件，局部替换音轨并校验…');
     staging = fs.mkdtempSync(path.join(path.dirname(destination), '.wavetidy-'));
     const candidate = path.join(staging, `candidate${ext}`);
-    await mux(source, meta, items, candidate);
-    const verification = await verify(source, meta, candidate, items, temp);
+    let container;
+    if (options.remux) {
+      await mux(source, meta, items, candidate);
+      container = { mode: 'remux' };
+    } else {
+      container = await exportPreserving(source, items, candidate, temp, sourceVersion);
+      console.log('  已逐字节核对局部写入范围以外的原文件数据。');
+    }
+    const verification = await verify(source, meta, candidate, items, temp, !options.remux);
+    if (sourceVersion && !sameFileVersion(sourceVersion, fs.statSync(source, { bigint: true }))) {
+      throw new Error('源文件在导出验证期间发生变化');
+    }
+    verification.container = container;
     try {
       fs.linkSync(candidate, destination);
     } catch (error) {

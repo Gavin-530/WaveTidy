@@ -9,6 +9,7 @@ const { spawn, spawnSync } = require('node:child_process');
 
 const cli = path.resolve(__dirname, '../src/wavetidy.cjs');
 const ffmpeg = process.env.AUDIO_REPAIR_FFMPEG || 'ffmpeg';
+const ffprobe = process.env.AUDIO_REPAIR_FFPROBE || 'ffprobe';
 const rate = 48000;
 const frames = 614400;
 
@@ -67,6 +68,65 @@ function readReport(file, suffix = '') {
 function repairedName(file) {
   const { dir, name, ext } = path.parse(file);
   return path.join(dir, `${name}-WaveTidy${ext}`);
+}
+
+function boxes(buffer, start = 0, end = buffer.length) {
+  const found = [];
+  for (let position = start; position < end;) {
+    let size = buffer.readUInt32BE(position);
+    const data = position + (size === 1 ? 16 : 8);
+    if (size === 1) size = Number(buffer.readBigUInt64BE(position + 8));
+    assert(size >= data - position && position + size <= end);
+    found.push({ type: buffer.toString('ascii', position + 4, position + 8), position, data, end: position + size });
+    position += size;
+  }
+  return found;
+}
+
+function addPrivateBoxes(file) {
+  const original = fs.readFileSync(file);
+  const movie = boxes(original).at(-1);
+  assert.equal(movie.type, 'moov');
+  function box(type, payload) {
+    const bytes = Buffer.alloc(8 + payload.length);
+    bytes.writeUInt32BE(bytes.length);
+    bytes.write(type, 4, 'ascii');
+    payload.copy(bytes, 8);
+    return bytes;
+  }
+  const nested = box('uuid', Buffer.concat([Buffer.from('d8efa80f8afe47629c551234df8c27bc', 'hex'),
+    Buffer.from('Private metadata inside moov')]));
+  const top = box('wvtd', Buffer.from('Private top-level payload\x00\xff', 'latin1'));
+  original.writeUInt32BE(movie.end - movie.position + nested.length, movie.position);
+  fs.writeFileSync(file, Buffer.concat([original, nested, top]));
+}
+
+function assertLocalMovieChanges(file, aacTarget = false) {
+  const source = fs.readFileSync(file);
+  const repaired = fs.readFileSync(repairedName(file));
+  assert(repaired.length >= source.length);
+  if (!aacTarget) assert.equal(repaired.length, source.length);
+  const { packets } = JSON.parse(command(ffprobe, ['-v', 'error', '-select_streams', '2', '-show_packets',
+    '-show_entries', 'packet=pos,size', '-of', 'json', file]));
+  const allowed = packets.map(({ pos, size }) => ({ start: Number(pos), end: Number(pos) + Number(size) }));
+  if (aacTarget) {
+    const child = (parent, type) => boxes(source, parent.data, parent.end).find((box) => box.type === type);
+    const movie = boxes(source).find((box) => box.type === 'moov');
+    const target = boxes(source, movie.data, movie.end).filter((box) => box.type === 'trak')[2];
+    const table = child(child(child(target, 'mdia'), 'minf'), 'stbl');
+    const sizes = child(table, 'stsz');
+    const offsets = child(table, 'stco');
+    allowed.push({ start: sizes.data + 12, end: sizes.end }, { start: offsets.data + 8, end: offsets.end });
+    assert(boxes(repaired, source.length).every((box) => box.type === 'mdat'));
+  }
+  let cursor = 0;
+  for (const { start, end } of allowed.sort((a, b) => a.start - b.start)) {
+    assert(start >= cursor && end <= source.length);
+    assert(source.subarray(cursor, start).equals(repaired.subarray(cursor, start)), `unexpected change before ${start}`);
+    cursor = end;
+  }
+  assert(source.subarray(cursor).equals(repaired.subarray(cursor, source.length)));
+  assert(!source.equals(repaired));
 }
 
 function decode(file, stream, temp) {
@@ -153,6 +213,7 @@ async function main() {
     const duplicate = mux('05-duplicate.mov', ['reference', 'reference']);
     const unrelated = mux('06-unrelated.mov', ['reference', 'clean']);
     const conflict = mux('07-conflict.mkv', ['reference', 'reference', 'mix', 'clean']);
+    for (const file of [partial, aac]) addPrivateBoxes(file);
     const originalHash = createHash('sha256').update(fs.readFileSync(pcm)).digest('hex');
 
     const batch = command(process.execPath, [cli, videos, '--auto', '--manual-fallback', '--report', '--max-delay', '0.1'], 1);
@@ -162,7 +223,15 @@ async function main() {
     assert.equal(multi.choice.proposal.reference, 1);
     assert.deepEqual(multi.choice.proposal.targets.map((edge) => edge.target), [2, 3]);
     assert.equal(multi.repair.verification.attachmentStreams, 1);
+    assert.equal(multi.repair.verification.container.mode, 'copy-patch');
+    assert.equal(multi.repair.verification.container.appendedBytes, 0);
+    assert(multi.repair.verification.container.checksumFields > 0);
     assert.equal(readReport(aac).repair.verification.chapters, 1);
+    const aacPreservation = readReport(aac).repair.verification.container;
+    assert(aacPreservation.indexByteRanges > 0);
+    assert(aacPreservation.appendedBytes > 0);
+    assertLocalMovieChanges(partial);
+    assertLocalMovieChanges(aac, true);
     for (const file of [partial, aac]) {
       assert.deepEqual(readReport(file).audio.map((track) => track.name), trackNames);
     }
@@ -212,7 +281,25 @@ async function main() {
     command(process.execPath, [cli, partial, '--reference', '1', '--targets', '2', '--export',
       '--output', manual, '--max-delay', '0.1']);
     assert(fs.existsSync(manual));
-    console.log(`WaveTidy smoke passed. PCM sample equality, AAC +${improvementDb.toFixed(2)} dB, skip cases, review and manual export.`);
+    const remux = path.join(temp, 'remux.mov');
+    const remuxOutput = command(process.execPath, [cli, partial, '--reference', '1', '--targets', '2', '--export',
+      '--output', remux, '--max-delay', '0.1', '--remux']);
+    assert.match(remuxOutput, /重新封装并校验/);
+    assert(fs.existsSync(remux));
+
+    const privateTail = path.join(temp, 'private-tail.mp4');
+    const contents = fs.readFileSync(aac);
+    const privateBox = boxes(contents).at(-1);
+    assert.equal(privateBox.type, 'wvtd');
+    contents.writeUInt32BE(0, privateBox.position);
+    fs.writeFileSync(privateTail, contents);
+    const refused = spawnSync(process.execPath, [cli, privateTail, '--reference', '1', '--targets', '2', '--export',
+      '--max-delay', '0.1'], { encoding: 'utf8', windowsHide: true });
+    assert.equal(refused.status, 1, refused.stdout + refused.stderr);
+    assert.match(refused.stdout + refused.stderr, /无法保留原封装：最后一个区块延伸到文件末尾/);
+    assert(!fs.existsSync(repairedName(privateTail)));
+    assert(fs.readFileSync(privateTail).equals(contents));
+    console.log(`WaveTidy smoke passed. Copy-and-patch, private data, PCM equality, AAC +${improvementDb.toFixed(2)} dB, manual and remux exports.`);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }
