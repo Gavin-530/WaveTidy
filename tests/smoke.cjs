@@ -129,9 +129,9 @@ function assertLocalMovieChanges(file, aacTarget = false) {
   assert(!source.equals(repaired));
 }
 
-function decode(file, stream, temp) {
+function decode(file, stream, temp, inputOptions = []) {
   const rawFile = path.join(temp, 'decoded.f64');
-  command(ffmpeg, ['-v', 'error', '-y', '-i', file, '-map', `0:${stream}`, '-c:a', 'pcm_f64le', '-f', 'f64le', rawFile]);
+  command(ffmpeg, ['-v', 'error', '-y', ...inputOptions, '-i', file, '-map', `0:${stream}`, '-c:a', 'pcm_f64le', '-f', 'f64le', rawFile]);
   return fs.readFileSync(rawFile);
 }
 
@@ -253,20 +253,18 @@ async function main() {
     const improvementDb = 10 * Math.log10(errorBefore / errorAfter);
     assert(improvementDb >= 7, `AAC improvement ${improvementDb.toFixed(2)} dB`);
 
-    const review = path.join(temp, 'review-cancelled.mov');
+    const review = path.join(temp, 'review.mov');
     await interact([duplicate, '--review', '--report', '--max-delay', '0.1', '--output', review],
-      [['M 手动选轨', 'm'], ['独立参考轨编号', '1'], ['待修轨编号', '2'],
-        ['试听 1 原音', ''], ['导出修复视频', '']]);
-    assert(!fs.existsSync(review));
-    assert.equal(readReport(duplicate, '-2').status, 'skipped');
+      [['M 手动选轨', 'm'], ['独立参考轨编号', '1'], ['待修轨编号', '2']]);
+    assert(fs.existsSync(review));
+    assert.equal(readReport(duplicate, '-2').status, 'repaired');
     assert.equal(readReport(duplicate, '-2').choice.selection, 'manual');
     assert.equal(readReport(duplicate).mode, 'auto');
 
     const fallback = path.join(temp, 'fallback.mkv');
     const fallbackOutput = await interact([conflict, '--auto', '--manual-fallback', '--report', '--max-delay', '0.1',
       '--output', fallback], [['M 手动选轨', 'm'], ['独立参考轨编号', '2'], ['待修轨编号', '3,4'],
-      ['Enter 重新选轨', ''], ['独立参考轨编号', '2'], ['待修轨编号', '3'],
-      ['试听 1 原音', ''], ['导出修复视频', 'y']]);
+      ['Enter 重新选轨', ''], ['独立参考轨编号', '2'], ['待修轨编号', '3']]);
     assert.match(fallbackOutput, /候选参考流 1 → 待修流 3/);
     assert.match(fallbackOutput, /候选参考流 2 → 待修流 3/);
     assert.match(fallbackOutput, /参考轨 2 → 待修轨 4：没有找到重复出现的可靠延迟/);
@@ -281,6 +279,28 @@ async function main() {
     command(process.execPath, [cli, partial, '--reference', '1', '--targets', '2', '--export',
       '--output', manual, '--max-delay', '0.1']);
     assert(fs.existsSync(manual));
+
+    // Model OBS replay pre-roll, including a cut inside a PCM packet.
+    const replay = path.join(temp, 'replay.mov');
+    const bytes = fs.readFileSync(duplicate);
+    const movie = boxes(bytes).find((box) => box.type === 'moov');
+    const children = (box) => boxes(bytes, box.data, box.end);
+    const skip = 20496;
+    for (const track of children(movie).filter((box) => box.type === 'trak').slice(1)) {
+      const edit = children(children(track).find((box) => box.type === 'edts')).find((box) => box.type === 'elst');
+      assert.equal(bytes[edit.data], 0);
+      bytes.writeUInt32BE((frames - skip) / 48, edit.data + 8);
+      bytes.writeInt32BE(skip, edit.data + 12);
+    }
+    fs.writeFileSync(replay, bytes);
+    command(process.execPath, [cli, replay, '--reference', '1', '--targets', '2', '--export', '--max-delay', '0.1']);
+    const visible = decode(repairedName(replay), 2, temp);
+    assert.equal(visible.length, (frames - skip) * 16);
+    const stored = decode(repairedName(replay), 2, temp, ['-ignore_editlist', '1']);
+    const original = decode(duplicate, 2, temp);
+    assert(stored.subarray(0, skip * 16).equals(original.subarray(0, skip * 16)));
+    assert(stored.subarray(skip * 16).equals(visible));
+    assert(!stored.equals(original));
     const remux = path.join(temp, 'remux.mov');
     const remuxOutput = command(process.execPath, [cli, partial, '--reference', '1', '--targets', '2', '--export',
       '--output', remux, '--max-delay', '0.1', '--remux']);

@@ -162,7 +162,20 @@ function movieLayout(fd, size) {
     const timing = one(sample, 'stts');
     requireBody(timing, 8);
     requireLayout(timing.start + 8 + movie.readUInt32BE(timing.start + 4) * 8 === timing.end, '样本时间表长度无效');
-    tracks.set(id, { chunks, entries, sampleCount, width, sizeOf, fixedSize, compact,
+    function pcmLeadIn() {
+      const edit = one(children(one(track, 'edts')), 'elst');
+      const header = one(mdia, 'mdhd');
+      requireBody(edit, 20);
+      requireBody(header, 16);
+      const wide = movie[edit.start] === 1;
+      const scaleAt = header.start + (movie[header.start] === 1 ? 20 : 12);
+      requireLayout(movie[edit.start] <= 1 && movie[header.start] <= 1 && scaleAt + 4 <= header.end
+        && edit.end - edit.start === (wide ? 28 : 20) && movie.readUInt32BE(edit.start + 4) === 1
+        && movie.readInt32BE(edit.end - 4) === 65536, 'PCM 编辑列表需要单段正常速度播放');
+      const start = wide ? Number(movie.readBigInt64BE(edit.start + 16)) : movie.readInt32BE(edit.start + 12);
+      return { start, scale: movie.readUInt32BE(scaleAt) };
+    }
+    tracks.set(id, { chunks, entries, sampleCount, width, sizeOf, fixedSize, compact, pcmLeadIn,
       sizeTable: moov.start + sizesStart, timing: movie.subarray(timing.start, timing.end) });
   }
   return { tracks, last: top.at(-1) };
@@ -194,11 +207,25 @@ function moviePatches(source, size, tracks) {
     requireLayout(track?.chunks.length && track.entries.length === 1 && track.chunks.every((chunk) => chunk.local),
       `流 ${stream.index} 缺少可定位的本地样本`);
     if (frameBytes) {
+      // OBS replay files can keep pre-roll in mdat that the decoder skips via elst.
+      const stored = track.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+      let skip = stored - frameBytes * count;
+      if (skip !== 0) {
+        const { start, scale } = track.pcmLeadIn();
+        const { timing, sampleCount } = track;
+        requireLayout(start > 0 && scale === Number(stream.sample_rate) && track.fixedSize === frameBytes
+          && timing.length === 16 && timing.readUInt32BE(8) === sampleCount && timing.readUInt32BE(12) === 1
+          && start + count === sampleCount, `流 ${stream.index} 的 PCM 样本数量与编辑列表无法对应`);
+      }
       let from = 0;
       for (const chunk of track.chunks) {
         requireLayout(chunk.length > 0 && chunk.length % frameBytes === 0, `流 ${stream.index} 的 PCM 块没有完整的采样帧`);
-        patches.push({ at: chunk.at, length: chunk.length, file, from, kind: 'audio' });
-        from += chunk.length;
+        const offset = Math.min(skip, chunk.length);
+        skip -= offset;
+        const length = chunk.length - offset;
+        if (!length) continue;
+        patches.push({ at: chunk.at + offset, length, file, from, kind: 'audio' });
+        from += length;
       }
       requireLayout(from === frameBytes * count && from === fs.statSync(file).size,
         `流 ${stream.index} 的 PCM 样本数量无法对应`);

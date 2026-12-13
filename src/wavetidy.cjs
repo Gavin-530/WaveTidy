@@ -15,12 +15,11 @@ const legacyOutputSuffix = '-音轨修复';
 const pcmCodec = /^pcm_(?:[su](?:8|(?:16|24|32)(?:le|be))|f(?:32|64)(?:le|be))$/;
 const ffmpeg = process.env.AUDIO_REPAIR_FFMPEG || 'ffmpeg';
 const ffprobe = process.env.AUDIO_REPAIR_FFPROBE || 'ffprobe';
-const ffplay = process.env.AUDIO_REPAIR_FFPLAY || 'ffplay';
 const db = (power) => 10 * Math.log10(Math.max(1e-20, power));
 
-function run(exe, args, { stdout, stderr, playback = false } = {}) {
+function run(exe, args, { stdout, stderr } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(exe, args, { windowsHide: !playback, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(exe, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let commandOutput = '';
     let errors = '';
     let parseError;
@@ -407,7 +406,7 @@ function checkWindows(target, makePrediction, [first, end]) {
     const plausible = (x) => x.power < 1e-9 || (x.ratio > 0.35 && x.ratio < 2 && x.corr > 0.05);
     const active = overall.power >= 1e-9 && overall.ratio > 0.5 && overall.ratio < 1.6 && overall.corr > 0.08
       && plausible(a) && plausible(b);
-    return { start, stop, active, silent: overall.power < 1e-9, ...overall };
+    return { start, stop, active, silent: overall.power < 1e-9 };
   });
 }
 
@@ -492,15 +491,13 @@ async function repair(file, stream, originalRef, options, temp) {
     const applied = active.reduce((sum, x) => sum + x.stop - x.start, 0) / target.rate;
     const uncertain = checked.filter((x) => !x.active && !x.silent)
       .reduce((sum, x) => sum + x.stop - x.start, 0) / target.rate;
-    const audition = (item) => item.power * Math.max(0.05, 1 - item.corr ** 2);
-    const sample = active.reduce((best, item) => audition(item) > audition(best) ? item : best);
     const delayMs = 1000 * match.delay / target.rate;
     console.log(`  流 ${stream.index}  延迟 ${delayMs.toFixed(3)} ms（${match.delay.toFixed(2)} 采样）`);
     console.log(`  增益矩阵 ${matrix.map((row) => `[${row.map((gain) => gain.toFixed(5)).join(', ')}]`).join(' ')}`);
     console.log(`  一致的分析片段 ${match.count} 个，最高匹配 ${match.score.toFixed(2)}，处理 ${applied.toFixed(2)} 秒`);
     if (uncertain >= 0.05) console.log(`  保留 ${uncertain.toFixed(2)} 秒参考有声但串音证据不足的片段`);
-    if (peak > 1.000001) console.log(`  修复峰值 ${peak.toFixed(4)}，试听时请检查峰值失真`);
-    return { stream, target, repaired, sample, statistics: { stream: stream.index, delayMs,
+    if (peak > 1.000001) console.log(`  修复峰值 ${peak.toFixed(4)}，可能出现峰值失真`);
+    return { stream, repaired, statistics: { stream: stream.index, delayMs,
       gainMatrix: matrix, matchingWindows: match.count, maxCorrelation: match.score,
       processedSeconds: applied, uncertainSeconds: uncertain, peak } };
   } finally {
@@ -633,39 +630,6 @@ async function detect(source, audio, maxDelay) {
   else if (tracks.length < 2) result.reason = '可分析的 AAC / PCM 音轨不足两条';
   else result.reason = '没有找到方向明确、可安全自动处理的串音';
   return result;
-}
-
-async function preview(item, temp, input) {
-  const { stream, target, repaired, sample } = item;
-  const first = Math.max(0, sample.start - 2 * target.rate);
-  const count = Math.min(target.count - first, 8 * target.rate);
-  console.log(`\n试听流 ${stream.index}，轨内 ${(first / target.rate).toFixed(2)} 秒起，共 ${(count / target.rate).toFixed(2)} 秒。`);
-  const read = (audio) => {
-    const fd = fs.openSync(audio.file, 'r');
-    try { return readAudio({ ...audio, fd }, first, count); } finally { fs.closeSync(fd); }
-  };
-  const original = read(target);
-  const restored = read(repaired);
-  const removed = original.map((x, i) => x - restored[i]);
-  const clips = [original, restored, removed];
-  while (true) {
-    const answer = (await input.question('试听 1 原音 / 2 修复 / 3 减掉的声音 / Enter 继续 ［Q 取消］ ')).trim().toLowerCase();
-    if (answer === 'q') return false;
-    if (!answer) return true;
-    const clip = clips[Number(answer) - 1];
-    if (!clip) continue;
-    const media = path.join(temp, `preview-${stream.index}.f64`);
-    fs.writeFileSync(media, Buffer.from(clip.buffer, clip.byteOffset, clip.byteLength));
-    try {
-      const layout = target.layout && target.layout !== 'unknown' ? target.layout : `${target.channels}c`;
-      await run(ffplay, ['-v', 'error', '-nodisp', '-autoexit', '-f', 'f64le',
-        '-sample_rate', String(target.rate), '-ch_layout', layout, '-i', media], { playback: true });
-    } catch (error) {
-      console.log(error.message);
-      console.log('可按 Enter 跳过试听');
-      return true;
-    }
-  }
 }
 
 function disposition(stream) {
@@ -983,14 +947,14 @@ function verifyWaveform(repaired, actual, stream) {
 
 const help = `WaveTidy | 参考音轨相消
 
-拖单个视频到 WaveTidy.cmd 自动修复，选轨不明确时可手动选轨和试听。
+拖单个视频到 WaveTidy.cmd 自动修复，选轨不明确时可手动选轨后直接开始。
 WaveTidy-Review.cmd 可在导出前检查自动建议或手动选轨。
 可传入一个或多个文件，也可传入文件夹（扫描当前层）。
 
 命令行选项
   --auto              自动选轨并导出（默认），方向不明确时跳过
-  --manual-fallback   自动处理单个视频时，选轨不明确即可手动选择并试听
-  --review            自动分析，用户选择音轨并试听后决定是否导出
+  --manual-fallback   自动处理单个视频时，选轨不明确即可手动选轨后直接开始
+  --review            接受建议或手动选轨后直接开始，也可跳过
   --report            保存自动分析与处理详情，报告为 JSON 文件
   --direct            选完轨直接处理，可处理多个视频
   --reference 1       参考流编号，以第一个可用视频所列编号为准
@@ -1101,7 +1065,7 @@ async function selectTracks(source, audio, options, input) {
     console.log(`  ${stream.index}  ${stream.codec_name}  ${stream.sample_rate} Hz  ${stream.channels} 声道  ${labels}`.trimEnd());
   }
   const ref = (options.reference ?? await input.question('独立参考轨编号 ')).trim();
-  const targets = (options.targets ?? await input.question('待修轨编号，多个用逗号隔开 ')).trim().split(/[,，\s]+/);
+  const targets = (options.targets ?? await input.question('待修轨编号（多个用逗号隔开，按 Enter 开始） ')).trim().split(/[,，\s]+/);
   const reference = audio.findIndex((stream) => String(stream.index) === ref);
   const selected = [...new Set(targets)].map((id) => audio.findIndex((stream) => String(stream.index) === id));
   if (reference < 0 || selected.some((index) => index < 0 || index === reference)) {
@@ -1121,7 +1085,7 @@ function routingDifference(route, audio) {
   return '';
 }
 
-async function processVideo(source, meta, reference, selected, destination, options, previewInput, expected = []) {
+async function processVideo(source, meta, reference, selected, destination, options, expected = []) {
   for (const stream of [reference, ...selected]) {
     if (!supportedAudio(stream)) {
       throw new Error(`流 ${stream.index} 的 ${stream.codec_name} 超出 AAC / 常规整数与浮点 PCM 范围`);
@@ -1148,11 +1112,6 @@ async function processVideo(source, meta, reference, selected, destination, opti
         throw new Error(`流 ${stream.index} 的全采样率复核与自动分析延迟不一致`);
       }
       items.push(item);
-      if (previewInput && !await preview(item, temp, previewInput)) return null;
-    }
-    if (previewInput) {
-      console.log(`\n输出到 ${destination}`);
-      if (!/^(y|yes|是)$/i.test((await previewInput.question('导出修复视频？［y / Enter 取消］ ')).trim())) return null;
     }
     console.log(options.remux ? '\n重新封装并校验…' : '\n复制原文件，局部替换音轨并校验…');
     staging = fs.mkdtempSync(path.join(path.dirname(destination), '.wavetidy-'));
@@ -1239,7 +1198,7 @@ async function chooseAction(source, audio, detection, options, input) {
       console.log(`  流 ${pair.streams.join('、')} 有共享信号（最高相关 ${pair.maxCorrelation.toFixed(2)}），方向不确定。`);
     }
   }
-  const question = proposal ? 'Enter 使用建议 / M 手动选轨 / S 跳过 ' : 'M 手动选轨 / Enter 跳过 ';
+  const question = proposal ? 'Enter 按建议开始 / M 手动选轨 / S 跳过 ' : 'M 手动选轨 / Enter 跳过 ';
   for (;;) {
     const answer = (await input.question(question)).trim().toLowerCase();
     if (answer === 's' || (!answer && !proposal)) return null;
@@ -1279,9 +1238,7 @@ async function automatic(entries, options, input) {
       const [reference, ...targets] = [choice.proposal.reference, ...choice.proposal.targets.map((item) => item.target)]
         .map((streamIndex) => audio.find((stream) => stream.index === streamIndex));
       const expected = choice.selection === 'manual' ? [] : choice.proposal.targets;
-      const repaired = await processVideo(source, meta, reference, targets, destination, options,
-        choice.selection === 'automatic' ? null : input, expected);
-      if (!repaired) { result.reason = '用户取消导出'; continue; }
+      const repaired = await processVideo(source, meta, reference, targets, destination, options, expected);
       result.status = 'repaired';
       result.output = destination;
       result.repair = repaired;
@@ -1351,7 +1308,7 @@ async function main() {
       if (!route) {
         if (batch) console.log('本次按音轨顺序套用到其他视频。有名称或语言的音轨也会检查标签。');
         route = await selectTracks(source, audio, options, input);
-        if (direct) input?.close();
+        input?.close();
       } else {
         const difference = routingDifference(route, audio);
         if (difference) { record('跳过', source, difference); continue; }
@@ -1361,7 +1318,8 @@ async function main() {
       if (fs.existsSync(destination)) { record('跳过', source, `输出已存在：${destination}`); continue; }
       if (batch) console.log(`  参考流 ${reference.index}，待修流 ${targets.map((stream) => stream.index).join(', ')}`);
       try {
-        if (await processVideo(source, meta, reference, targets, destination, options, direct ? null : input)) success++;
+        await processVideo(source, meta, reference, targets, destination, options);
+        success++;
       } catch (error) { record('失败', source, error.message); }
     }
     const failed = issues.filter((issue) => issue.kind === '失败').length;
