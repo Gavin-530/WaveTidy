@@ -254,8 +254,11 @@ async function main() {
     assert(improvementDb >= 7, `AAC improvement ${improvementDb.toFixed(2)} dB`);
 
     const review = path.join(temp, 'review.mov');
-    await interact([duplicate, '--review', '--report', '--max-delay', '0.1', '--output', review],
-      [['M 手动选轨', 'm'], ['独立参考轨编号', '1'], ['待修轨编号', '2']]);
+    const reviewOutput = await interact(['--review', '--report', '--max-delay', '0.1', '--output', review],
+      [['按 Enter 确认（留空退出）', `"${duplicate}"`], ['Enter 自动分析', 'm'], ['独立参考轨编号', '1'], ['待修轨编号', '2']]);
+    assert.doesNotMatch(reviewOutput, /音轨之间的串音关系|Enter 退出/);
+    assert.match(reviewOutput, /导出完成[^]*正在校验[^]*已逐字节核对[^]*校验通过/);
+    assert.equal(readReport(duplicate, '-2').detection.skipped, true);
     assert(fs.existsSync(review));
     assert.equal(readReport(duplicate, '-2').status, 'repaired');
     assert.equal(readReport(duplicate, '-2').choice.selection, 'manual');
@@ -263,7 +266,7 @@ async function main() {
 
     const fallback = path.join(temp, 'fallback.mkv');
     const fallbackOutput = await interact([conflict, '--auto', '--manual-fallback', '--report', '--max-delay', '0.1',
-      '--output', fallback], [['M 手动选轨', 'm'], ['独立参考轨编号', '2'], ['待修轨编号', '3,4'],
+      '--output', fallback], [['Enter 自动分析', ''], ['M 手动选轨', 'm'], ['独立参考轨编号', '2'], ['待修轨编号', '3,4'],
       ['Enter 重新选轨', ''], ['独立参考轨编号', '2'], ['待修轨编号', '3']]);
     assert.match(fallbackOutput, /候选参考流 1 → 待修流 3/);
     assert.match(fallbackOutput, /候选参考流 2 → 待修流 3/);
@@ -279,6 +282,30 @@ async function main() {
     command(process.execPath, [cli, partial, '--reference', '1', '--targets', '2', '--export',
       '--output', manual, '--max-delay', '0.1']);
     assert(fs.existsSync(manual));
+
+    // Read the published file at the announcement, then simulate an external edit.
+    const changed = path.join(temp, 'changed.mov');
+    const hook = path.join(temp, 'edit-after-export.cjs');
+    fs.writeFileSync(hook, `
+      const fs = require('node:fs');
+      const log = console.log;
+      console.log = (message, ...args) => {
+        log(message, ...args);
+        if (!String(message).startsWith('导出完成')) return;
+        const file = ${JSON.stringify(changed)};
+        const data = fs.readFileSync(file);
+        require('node:assert/strict')(data.equals(fs.readFileSync(${JSON.stringify(manual)})));
+        data[0] ^= 1;
+        fs.writeFileSync(file, data);
+      };
+    `);
+    const edited = command(process.execPath, ['--require', hook, cli, partial, '--auto', '--report',
+      '--output', changed, '--max-delay', '0.1'], 1);
+    assert.match(edited, /校验未通过，请勿继续使用此文件[^]*原封装校验失败/);
+    assert.doesNotMatch(edited, /校验通过/);
+    assert(fs.existsSync(changed));
+    assert.equal(readReport(partial, '-2').status, 'failed');
+    assert.equal(readReport(partial, '-2').output, changed);
 
     // Model OBS replay pre-roll, including a cut inside a PCM packet.
     const replay = path.join(temp, 'replay.mov');
@@ -304,7 +331,7 @@ async function main() {
     const remux = path.join(temp, 'remux.mov');
     const remuxOutput = command(process.execPath, [cli, partial, '--reference', '1', '--targets', '2', '--export',
       '--output', remux, '--max-delay', '0.1', '--remux']);
-    assert.match(remuxOutput, /重新封装并校验/);
+    assert.match(remuxOutput, /重新封装…[^]*导出完成[^]*正在校验[^]*校验通过/);
     assert(fs.existsSync(remux));
 
     const privateTail = path.join(temp, 'private-tail.mp4');

@@ -393,7 +393,7 @@ function sameFileVersion(before, after) {
   return ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].every((key) => before[key] === after[key]);
 }
 
-function verifyCopy(source, destination, originalSize, patches) {
+function verifyCopy(sourcePath, destinationPath, originalSize, patches) {
   const buffers = [Buffer.allocUnsafe(1024 * 1024), Buffer.allocUnsafe(1024 * 1024)];
   function equalBetween(start, end) {
     for (let at = start; at < end;) {
@@ -404,13 +404,21 @@ function verifyCopy(source, destination, originalSize, patches) {
       at += size;
     }
   }
-  let position = 0;
-  for (const patch of patches) {
-    if (patch.at >= originalSize) break;
-    equalBetween(position, patch.at);
-    position = patch.at + patch.length;
+  const source = fs.openSync(sourcePath, 'r');
+  let destination;
+  try {
+    destination = fs.openSync(destinationPath, 'r');
+    let position = 0;
+    for (const patch of patches) {
+      if (patch.at >= originalSize) break;
+      equalBetween(position, patch.at);
+      position = patch.at + patch.length;
+    }
+    equalBetween(position, originalSize);
+  } finally {
+    if (destination !== undefined) fs.closeSync(destination);
+    fs.closeSync(source);
   }
-  equalBetween(position, originalSize);
 }
 
 function preserveCopy(sourcePath, destination, tracks, packets, sourceVersion) {
@@ -451,9 +459,8 @@ function preserveCopy(sourcePath, destination, tracks, packets, sourceVersion) {
       writeAt(output, bytes, crc.start);
     }
     requireLayout(fs.fstatSync(output).size === plan.size, '输出大小与局部写入计划不同');
-    verifyCopy(source, output, size, ordered);
     requireLayout(sameFileVersion(version, fs.statSync(sourcePath, { bigint: true })), '源文件在导出过程中发生变化');
-    return {
+    const container = {
       mode: 'copy-patch',
       originalBytes: size,
       appendedBytes: plan.size - size,
@@ -461,6 +468,7 @@ function preserveCopy(sourcePath, destination, tracks, packets, sourceVersion) {
       indexByteRanges: ordered.filter((patch) => patch.kind === 'index' && patch.at < size).length,
       checksumFields: plan.checksums.length,
     };
+    return { container, verifyBytes: (file) => verifyCopy(sourcePath, file, size, ordered) };
   } finally {
     for (const fd of files.values()) fs.closeSync(fd);
     if (output !== undefined) fs.closeSync(output);

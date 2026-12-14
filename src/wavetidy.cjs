@@ -947,13 +947,13 @@ function verifyWaveform(repaired, actual, stream) {
 
 const help = `WaveTidy | 参考音轨相消
 
-拖单个视频到 WaveTidy.cmd 自动修复，选轨不明确时可手动选轨后直接开始。
+拖单个视频到 WaveTidy.cmd，按回车自动分析，或输入 M 跳过分析直接选轨。
 WaveTidy-Review.cmd 可在导出前检查自动建议或手动选轨。
 可传入一个或多个文件，也可传入文件夹（扫描当前层）。
 
 命令行选项
   --auto              自动选轨并导出（默认），方向不明确时跳过
-  --manual-fallback   自动处理单个视频时，选轨不明确即可手动选轨后直接开始
+  --manual-fallback   单个视频可在分析前或自动选轨不明确时手动选轨
   --review            接受建议或手动选轨后直接开始，也可跳过
   --report            保存自动分析与处理详情，报告为 JSON 文件
   --direct            选完轨直接处理，可处理多个视频
@@ -1096,7 +1096,7 @@ async function processVideo(source, meta, reference, selected, destination, opti
   if (!options.remux && ext.toLowerCase() === '.mkv' && selected.some((stream) => stream.codec_name === 'aac')) {
     throw new Error('无法保留原封装：目前 Matroska 局部替换只支持定长 PCM');
   }
-  const sourceVersion = options.remux ? null : fs.statSync(source, { bigint: true });
+  const sourceVersion = fs.statSync(source, { bigint: true });
   let temp;
   let staging;
   try {
@@ -1113,30 +1113,46 @@ async function processVideo(source, meta, reference, selected, destination, opti
       }
       items.push(item);
     }
-    console.log(options.remux ? '\n重新封装并校验…' : '\n复制原文件，局部替换音轨并校验…');
+    console.log(options.remux ? '\n重新封装…' : '\n复制原文件，局部替换音轨…');
     staging = fs.mkdtempSync(path.join(path.dirname(destination), '.wavetidy-'));
     const candidate = path.join(staging, `candidate${ext}`);
-    let container;
+    let exported;
     if (options.remux) {
       await mux(source, meta, items, candidate);
-      container = { mode: 'remux' };
+      exported = { container: { mode: 'remux' } };
     } else {
-      container = await exportPreserving(source, items, candidate, temp, sourceVersion);
-      console.log('  已逐字节核对局部写入范围以外的原文件数据。');
+      exported = await exportPreserving(source, items, candidate, temp, sourceVersion);
     }
-    const verification = await verify(source, meta, candidate, items, temp, !options.remux);
-    if (sourceVersion && !sameFileVersion(sourceVersion, fs.statSync(source, { bigint: true }))) {
-      throw new Error('源文件在导出验证期间发生变化');
+    if (!sameFileVersion(sourceVersion, fs.statSync(source, { bigint: true }))) {
+      throw new Error('源文件在导出过程中发生变化');
     }
-    verification.container = container;
     try {
       fs.linkSync(candidate, destination);
     } catch (error) {
       if (!['EPERM', 'ENOSYS', 'ENOTSUP', 'EXDEV'].includes(error.code)) throw error;
       fs.copyFileSync(candidate, destination, fs.constants.COPYFILE_EXCL);
     }
-    console.log(`修复完成\n${destination}`);
-    return { tracks: items.map((item) => item.statistics), verification };
+    try {
+      fs.unlinkSync(candidate);
+      const outputVersion = fs.statSync(destination, { bigint: true });
+      console.log(`导出完成，可先打开使用：\n${destination}\n正在校验，请勿修改或移动文件…`);
+      if (exported.verifyBytes) {
+        exported.verifyBytes(destination);
+        console.log('  已逐字节核对局部写入范围以外的原文件数据。');
+      }
+      const verification = await verify(source, meta, destination, items, temp, !options.remux);
+      if (!sameFileVersion(sourceVersion, fs.statSync(source, { bigint: true }))
+          || !sameFileVersion(outputVersion, fs.statSync(destination, { bigint: true }))) {
+        throw new Error('源文件或输出文件在校验期间发生变化');
+      }
+      verification.container = exported.container;
+      console.log('校验通过，修复完成。');
+      return { tracks: items.map((item) => item.statistics), verification };
+    } catch (cause) {
+      const error = new Error(`校验未通过，请勿继续使用此文件：${destination}\n${cause.message}`, { cause });
+      error.output = destination;
+      throw error;
+    }
   } finally {
     if (staging) fs.rmSync(staging, { recursive: true, force: true });
     if (temp) fs.rmSync(temp, { recursive: true, force: true });
@@ -1207,6 +1223,13 @@ async function chooseAction(source, audio, detection, options, input) {
   }
 }
 
+async function chooseBeforeAnalysis(input) {
+  for (;;) {
+    const answer = (await input.question('Enter 自动分析 / M 跳过分析，手动选轨 / S 跳过视频 ')).trim().toLowerCase();
+    if (['', 'm', 's'].includes(answer)) return answer;
+  }
+}
+
 async function automatic(entries, options, input) {
   const results = [];
   let reportErrors = 0;
@@ -1227,9 +1250,16 @@ async function automatic(entries, options, input) {
         result.reason = `输出已存在：${destination}`;
         continue;
       }
-      console.log(`分析 ${audio.length} 条音轨之间的串音关系…`);
-      result.detection = await detect(source, audio, options.maxDelay);
-      const choice = await chooseAction(source, audio, result.detection, options, input);
+      const action = input && audio.length >= 2 ? await chooseBeforeAnalysis(input) : '';
+      let choice;
+      if (action) {
+        result.detection = { skipped: true, pairs: [], reason: '用户跳过自动分析' };
+        if (action === 'm') choice = await chooseManualTracks(source, audio, result.detection, options, input);
+      } else {
+        console.log(`分析 ${audio.length} 条音轨之间的串音关系…`);
+        result.detection = await detect(source, audio, options.maxDelay);
+        choice = await chooseAction(source, audio, result.detection, options, input);
+      }
       if (!choice) {
         result.reason = input && audio.length >= 2 ? '用户跳过' : result.detection.reason;
         continue;
@@ -1244,6 +1274,7 @@ async function automatic(entries, options, input) {
       result.repair = repaired;
     } catch (error) {
       result.status = 'failed';
+      if (error.output) result.output = error.output;
       result.reason = error.message;
     } finally {
       if (result.reason) console.log(`${result.status === 'failed' ? '失败' : '跳过'}：${result.reason}`);
@@ -1271,7 +1302,7 @@ async function main() {
   try {
     if (!options.files.length) input = openInput();
     const values = options.files.length ? options.files : typedPaths(await input.question(direct || scanning
-      ? '拖入或输入视频或文件夹路径 ［Enter 退出］ ' : '拖入或输入视频路径 ［Enter 退出］ '));
+      ? '拖入或输入视频或文件夹路径，按 Enter 确认（留空退出） ' : '拖入或输入视频路径，按 Enter 确认（留空退出） '));
     if (!values.length) return;
     const entries = gather(values, direct || scanning);
     const batch = entries.length > 1;
