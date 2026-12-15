@@ -253,6 +253,13 @@ async function main() {
     const improvementDb = 10 * Math.log10(errorBefore / errorAfter);
     assert(improvementDb >= 7, `AAC improvement ${improvementDb.toFixed(2)} dB`);
 
+    const declined = path.join(temp, 'declined.mkv');
+    await interact(['--manual-fallback', pcm, '--max-delay', '0.1', '--output', declined],
+      [['R 分析后复核', 'R'], ['Enter 按建议开始', 's']]);
+    assert(!fs.existsSync(declined));
+    await interact(['--manual-fallback', '--review', duplicate, conflict],
+      [['Enter 自动分析并复核', 's'], ['Enter 自动分析并复核', 's']]);
+
     const review = path.join(temp, 'review.mov');
     const reviewOutput = await interact(['--review', '--report', '--max-delay', '0.1', '--output', review],
       [['按 Enter 确认（留空退出）', `"${duplicate}"`], ['Enter 自动分析', 'm'], ['独立参考轨编号', '1'], ['待修轨编号', '2']]);

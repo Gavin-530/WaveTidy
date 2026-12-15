@@ -1,7 +1,7 @@
 @echo off
 setlocal DisableDelayedExpansion
 chcp 65001 >nul
-node "%~dp0src\wavetidy.cjs" --auto --manual-fallback %*
+node "%~dp0src\wavetidy.cjs" --manual-fallback %*
 set "wavetidy_exit=%errorlevel%"
 echo.
 pause

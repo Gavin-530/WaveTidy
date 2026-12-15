@@ -948,7 +948,7 @@ function verifyWaveform(repaired, actual, stream) {
 const help = `WaveTidy | 参考音轨相消
 
 拖单个视频到 WaveTidy.cmd，按回车自动分析，或输入 M 跳过分析直接选轨。
-WaveTidy-Review.cmd 可在导出前检查自动建议或手动选轨。
+输入 R 可在修复前复核建议。批量复核请用 WaveTidy.cmd --review 文件夹路径。
 可传入一个或多个文件，也可传入文件夹（扫描当前层）。
 
 命令行选项
@@ -1001,7 +1001,7 @@ function parse(args) {
   if ((options.auto || options.review) && (options.reference || options.targets)) {
     throw new Error('命令行指定轨号请使用 --direct 或 --export。交互选轨可用 --review');
   }
-  if (options.manualFallback && !options.auto) throw new Error('--manual-fallback 用于自动模式');
+  if (options.manualFallback && !options.auto && !options.review) throw new Error('--manual-fallback 用于自动模式或复核模式');
   if (options.report && !options.auto && !options.review) throw new Error('--report 用于 --auto 或 --review');
   return options;
 }
@@ -1201,11 +1201,11 @@ async function chooseManualTracks(source, audio, detection, options, input) {
   }
 }
 
-async function chooseAction(source, audio, detection, options, input) {
+async function chooseAction(source, audio, detection, options, input, mode) {
   const { proposal } = detection;
   if (proposal) console.log(`建议参考流 ${proposal.reference}，待修流 ${proposal.targets.map((item) => item.target).join(', ')}`);
   else console.log(detection.reason);
-  if (options.auto && proposal) return { proposal, selection: 'automatic' };
+  if (mode === 'auto' && proposal) return { proposal, selection: 'automatic' };
   if (!input || audio.length < 2) return null;
   for (const pair of detection.pairs) {
     if (!proposal && pair.edge) {
@@ -1223,10 +1223,11 @@ async function chooseAction(source, audio, detection, options, input) {
   }
 }
 
-async function chooseBeforeAnalysis(input) {
+async function chooseBeforeAnalysis(input, review) {
+  const prompt = review ? 'Enter 自动分析并复核' : 'Enter 自动分析 / R 分析后复核';
   for (;;) {
-    const answer = (await input.question('Enter 自动分析 / M 跳过分析，手动选轨 / S 跳过视频 ')).trim().toLowerCase();
-    if (['', 'm', 's'].includes(answer)) return answer;
+    const answer = (await input.question(`${prompt} / M 跳过分析，手动选轨 / S 跳过视频 `)).trim().toLowerCase();
+    if (['', 'm', 's'].includes(answer) || (!review && answer === 'r')) return answer;
   }
 }
 
@@ -1250,15 +1251,16 @@ async function automatic(entries, options, input) {
         result.reason = `输出已存在：${destination}`;
         continue;
       }
-      const action = input && audio.length >= 2 ? await chooseBeforeAnalysis(input) : '';
+      const action = input && audio.length >= 2 ? await chooseBeforeAnalysis(input, options.review) : '';
+      if (action === 'r') result.mode = 'review';
       let choice;
-      if (action) {
+      if (action === 'm' || action === 's') {
         result.detection = { skipped: true, pairs: [], reason: '用户跳过自动分析' };
         if (action === 'm') choice = await chooseManualTracks(source, audio, result.detection, options, input);
       } else {
         console.log(`分析 ${audio.length} 条音轨之间的串音关系…`);
         result.detection = await detect(source, audio, options.maxDelay);
-        choice = await chooseAction(source, audio, result.detection, options, input);
+        choice = await chooseAction(source, audio, result.detection, options, input, result.mode);
       }
       if (!choice) {
         result.reason = input && audio.length >= 2 ? '用户跳过' : result.detection.reason;
